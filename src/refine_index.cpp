@@ -8,7 +8,10 @@
 #include "topk.hpp"
 #include "serialize.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <thread>
 #include <vector>
 #include <span>
 #include <cassert>
@@ -86,7 +89,52 @@ vector<Neighbor> RefineIndex::query_impl(span<const float> vec, size_t k, const 
     if (id_map_.live() == 0 || k == 0) return {};
     if (use_direct(filter)) return direct_scan(vec, k, *filter);
 
-    return rerank(vec, base_.query_impl(vec, candidates(k, filter), filter), k);
+    const vector<Neighbor> fetched = base_.query_impl(vec, candidates(k, filter), filter);
+    if (!data_.mapped() || fetched.empty()) return rerank(vec, fetched, k);
+
+    // A mapped store reads each candidate row that isn't in memory from disk, one after another
+    // while scoring. Once a query shows rows coming from disk, the next kColdQueries fault their
+    // rows in together first (fault_in), so a disk that serves many reads at once returns them in
+    // about one read's time. Warm queries only read the clock (MADV_WILLNEED, a system call per
+    // row, slowed them 24-74%, #121).
+    uint32_t left = cold_left_.load(std::memory_order_relaxed);
+    if (left > 0) {
+        const double per_row = fault_in(fetched);
+        cold_left_.store(per_row < kColdRowSeconds ? 0 : left - 1, std::memory_order_relaxed);
+        return rerank(vec, fetched, k);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    vector<Neighbor> results = rerank(vec, fetched, k);
+    const double per_row = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / double(fetched.size());
+    if (per_row >= kColdRowSeconds) cold_left_.store(kColdQueries, std::memory_order_relaxed);
+    return results;
+}
+
+double RefineIndex::fault_in(const vector<Neighbor>& candidates) const {
+    const size_t n = candidates.size();
+    const size_t bytes = dim() * sizeof(float);
+    std::atomic<size_t> next{0};
+    std::atomic<int64_t> waited_ns{0};
+    // reads one byte per 4 KB of each row (and its last byte), so every page it spans is faulted in
+    auto work = [&] {
+        int64_t local = 0;
+        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < n;) {
+            const auto t = std::chrono::steady_clock::now();
+            const volatile char* p = reinterpret_cast<const char*>(data_.row(static_cast<uint32_t>(candidates[i].index)));
+            for (size_t off = 0; off < bytes; off += 4096) (void)p[off];
+            (void)p[bytes - 1];
+            local += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count();
+        }
+        waited_ns.fetch_add(local, std::memory_order_relaxed);
+    };
+    // I/O threads wait on the disk rather than use a core, so they don't follow set_num_threads
+    const size_t threads = std::min(n, kIoThreads);
+    vector<std::thread> workers;
+    workers.reserve(threads - 1);
+    for (size_t t = 0; t + 1 < threads; ++t) workers.emplace_back(work);
+    work();
+    for (auto& w : workers) w.join();
+    return double(waited_ns.load()) * 1e-9 / double(n);
 }
 
 vector<vector<Neighbor>> RefineIndex::query_batch_impl(span<const float> queries, size_t num_queries, size_t k,

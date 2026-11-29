@@ -4,7 +4,9 @@
 #include "vecengine/id_map.hpp"
 #include "vecengine/vector_store.hpp"
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <span>
 #include <iosfwd>
@@ -104,6 +106,17 @@ private:
     // Exact top k of the base's candidates for vec (candidate ids are base slots).
     vector<Neighbor> rerank(span<const float> vec, const vector<Neighbor>& candidates, size_t k) const;
 
+    // Faults in the mapped rows of candidates from up to kIoThreads threads at once; returns the
+    // mean seconds spent waiting per row.
+    double fault_in(const vector<Neighbor>& candidates) const;
+
+    // A mapped row read from memory takes well under a microsecond and one read from disk tens to
+    // hundreds, so a mean at or above this per row means rows are coming from disk.
+    static constexpr double kColdRowSeconds = 20e-6;
+    // Queries that fault their rows in together after one is seen reading from disk.
+    static constexpr uint32_t kColdQueries = 32;
+    static constexpr size_t kIoThreads = 32;
+
     // Whether a filtered query skips the base and scores the allowed vectors
     // directly (see direct_scan).
     bool use_direct(const detail::SlotFilter* filter) const;
@@ -124,6 +137,7 @@ private:
     size_t k_factor_; // candidates fetched per result: k * k_factor
     detail::VectorStore data_; // raw vectors, one row per slot
     detail::IdMap id_map_;
+    mutable std::atomic<uint32_t> cold_left_{0}; // mapped queries left that fault their rows in together
 };
 
 } // namespace vecengine
