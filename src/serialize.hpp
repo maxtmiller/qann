@@ -58,8 +58,8 @@ T read_pod(std::istream& in) {
 }
 
 // Writes a uint64 element count followed by the elements.
-template <class T>
-void write_vec(std::ostream& out, const vector<T>& v) {
+template <class T, class A>
+void write_vec(std::ostream& out, const vector<T, A>& v) {
     static_assert(std::is_trivially_copyable_v<T>);
 
     const uint64_t size = v.size();
@@ -67,18 +67,18 @@ void write_vec(std::ostream& out, const vector<T>& v) {
     if (size > 0) out.write(reinterpret_cast<const char*>(v.data()), sizeof(T) * size);
 }
 
-// Reads a vector written by write_vec. Throws std::runtime_error if the
+// Reads a vector written by write_vec (into a vector with allocator A). Throws std::runtime_error if the
 // stored count exceeds max_len (guards against allocating from a corrupt
 // count) or the stream ends early. Callers pass the size they expect, e.g.
 // count * dim.
-template <class T>
-vector<T> read_vec(std::istream& in, uint64_t max_len) {
+template <class T, class A = std::allocator<T>>
+vector<T, A> read_vec(std::istream& in, uint64_t max_len) {
     static_assert(std::is_trivially_copyable_v<T>);
 
     uint64_t size = read_pod<uint64_t>(in);
     if (size > max_len) throw std::runtime_error("corrupt file: vector length exceeds expected size");
 
-    vector<T> v(size);
+    vector<T, A> v(size);
     if (size > 0) in.read(reinterpret_cast<char*>(v.data()), sizeof(T) * size);
     if (!in) throw std::runtime_error("truncated file");
 
