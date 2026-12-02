@@ -3,6 +3,7 @@
 #include "vecengine/index.hpp"
 #include "vecengine/id_map.hpp"
 #include "vecengine/sq.hpp"
+#include "vecengine/vector_store.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -253,9 +254,13 @@ private:
     int sq_bits_ = 0;          // 0 (floats), 4 or 8
     size_t code_bytes_ = 0;    // with SQ: bytes of codes per slot
     detail::SQ quant_;         // trained ranges; empty until train()
-    vector<float> data_;       // row-major, one row per slot; empty with SQ
-    vector<uint8_t> codes_;    // with SQ: code_bytes_ per slot, row-major
-    vector<uint32_t> level0_;  // per slot, M0_ + 1 entries: count, then neighbors
+    // Search reads a random row of each array per node visited, so they ask for huge pages:
+    // with 4 KB pages each node visited cost two page walks (imagenet-clip-512, M 8: +25% QPS).
+    template <class T>
+    using RowArray = vector<T, detail::HugePageAllocator<T>>;
+    RowArray<float> data_;       // row-major, one row per slot; empty with SQ
+    RowArray<uint8_t> codes_;    // with SQ: code_bytes_ per slot, row-major
+    RowArray<uint32_t> level0_;  // per slot, M0_ + 1 entries: count, then neighbors
     vector<vector<vector<uint32_t>>> upper_; // upper_[slot][level - 1]: neighbors on levels >= 1
     vector<uint8_t> levels_;   // top level of each slot
     vector<float> sqnorm_;     // InnerProduct: |x|^2 per slot; empty otherwise

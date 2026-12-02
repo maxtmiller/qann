@@ -290,16 +290,16 @@ std::unique_ptr<HNSWIndex> HNSWIndex::load_body(std::istream& in, uint32_t versi
     if (sq) {
         index->quant_.vmin = read_vec<float>(in, dim);
         index->quant_.step = read_vec<float>(in, dim);
-        index->codes_ = read_vec<uint8_t>(in, slots * index->code_bytes_);
+        index->codes_ = read_vec<uint8_t, detail::HugePageAllocator<uint8_t>>(in, slots * index->code_bytes_);
         const size_t ranges = index->quant_.vmin.size();
         if ((ranges != 0 && ranges != dim) || index->quant_.step.size() != ranges || (ranges == 0 && slots > 0) ||
             index->codes_.size() != slots * index->code_bytes_)
             throw corrupt("HNSWIndex SQ length mismatch");
     }
 
-    index->data_ = read_vec<float>(in, sq ? 0 : slots * dim);
+    index->data_ = read_vec<float, detail::HugePageAllocator<float>>(in, sq ? 0 : slots * dim);
     index->levels_ = read_vec<uint8_t>(in, slots);
-    index->level0_ = read_vec<uint32_t>(in, slots * (index->M0_ + 1));
+    index->level0_ = read_vec<uint32_t, detail::HugePageAllocator<uint32_t>>(in, slots * (index->M0_ + 1));
     if (index->data_.size() != (sq ? 0 : slots * dim) || index->levels_.size() != slots ||
         index->level0_.size() != slots * (index->M0_ + 1))
         throw corrupt("HNSWIndex length mismatch");
