@@ -105,6 +105,13 @@ void HNSWIndex::add_batch_impl(span<const float> vecs, size_t n, const int64_t* 
     update_norms(first);
 
     build(first, n);
+    move_to_huge_pages();
+}
+
+void HNSWIndex::move_to_huge_pages() {
+    detail::use_huge_pages(data_.data(), data_.size() * sizeof(float));
+    detail::use_huge_pages(codes_.data(), codes_.size());
+    detail::use_huge_pages(level0_.data(), level0_.size() * sizeof(uint32_t));
 }
 
 void HNSWIndex::update_norms(uint32_t first) {
@@ -212,6 +219,7 @@ size_t HNSWIndex::compact_impl(bool keep_ids) {
     update_norms(0);
 
     build(0, write_slot);
+    move_to_huge_pages();
 
     return remap.size() - id_map_.slots();
 }
@@ -290,16 +298,16 @@ std::unique_ptr<HNSWIndex> HNSWIndex::load_body(std::istream& in, uint32_t versi
     if (sq) {
         index->quant_.vmin = read_vec<float>(in, dim);
         index->quant_.step = read_vec<float>(in, dim);
-        index->codes_ = read_vec<uint8_t, detail::HugePageAllocator<uint8_t>>(in, slots * index->code_bytes_);
+        index->codes_ = read_vec<uint8_t, detail::HugePageAllocator<uint8_t, false>>(in, slots * index->code_bytes_);
         const size_t ranges = index->quant_.vmin.size();
         if ((ranges != 0 && ranges != dim) || index->quant_.step.size() != ranges || (ranges == 0 && slots > 0) ||
             index->codes_.size() != slots * index->code_bytes_)
             throw corrupt("HNSWIndex SQ length mismatch");
     }
 
-    index->data_ = read_vec<float, detail::HugePageAllocator<float>>(in, sq ? 0 : slots * dim);
+    index->data_ = read_vec<float, detail::HugePageAllocator<float, false>>(in, sq ? 0 : slots * dim);
     index->levels_ = read_vec<uint8_t>(in, slots);
-    index->level0_ = read_vec<uint32_t, detail::HugePageAllocator<uint32_t>>(in, slots * (index->M0_ + 1));
+    index->level0_ = read_vec<uint32_t, detail::HugePageAllocator<uint32_t, false>>(in, slots * (index->M0_ + 1));
     if (index->data_.size() != (sq ? 0 : slots * dim) || index->levels_.size() != slots ||
         index->level0_.size() != slots * (index->M0_ + 1))
         throw corrupt("HNSWIndex length mismatch");
@@ -332,6 +340,7 @@ std::unique_ptr<HNSWIndex> HNSWIndex::load_body(std::istream& in, uint32_t versi
     if (version >= 5) index->metric_ = read_metric(in);
     if (version >= 9) index->metadata_ = MetadataStore::load(in, slots);
     index->update_norms(0);
+    index->move_to_huge_pages();
     return index;
 }
 
