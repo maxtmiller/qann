@@ -170,32 +170,68 @@ TEST_CASE("MultiVectorIndex with every token fetched is exact MaxSim", "[multi]"
 TEST_CASE("MultiVectorIndex finds the exact top k with approximate token indexes", "[multi]") {
     const Data d;
     const auto want = brute_force(d, 10, false);
-    const int kind = GENERATE(0, 1, 2);
+    // IVF float, IVF fast-scan (floats stored here), HNSW, then IVF fast-scan with SQ8 and SQ4 stored here
+    const int kind = GENERATE(0, 1, 2, 3, 4);
+    const int sq_bits = kind == 3 ? 8 : kind == 4 ? 4 : 0;
     std::unique_ptr<DenseIndex> tokens;
     if (kind == 2) {
         tokens = std::make_unique<HNSWIndex>(kDim, 16, 100, false, 5, Metric::InnerProduct);
     } else {
         auto ivf = std::make_unique<IVFIndex>(kDim, 100, 20, false, Metric::InnerProduct);
-        if (kind == 1) ivf->enable_pq(8, 16, true);
+        if (kind != 0) ivf->enable_pq(8, 16, true);
         ivf->train(d.docs.vecs, d.docs.vecs.size() / kDim, 10, 1);
         tokens = std::move(ivf);
     }
     MultiVectorIndex mv(*tokens, 32, 10);
+    if (sq_bits) {
+        mv.enable_sq(sq_bits);
+        mv.train(d.docs.vecs, d.docs.vecs.size() / kDim);
+    }
     mv.add_batch(d.docs.vecs, d.docs.counts);
-    CHECK(mv.stores_tokens() == (kind == 1));
+    CHECK(mv.stores_tokens() == (kind != 0 && kind != 2));
+    CHECK(mv.sq_bits() == sq_bits);
     auto got = mv.query_batch(d.queries.vecs, d.queries.counts, 10);
     for (auto& row : got)
         for (Neighbor& n : row) n.index = static_cast<size_t>(500 + 2 * int64_t(n.index));  // auto ids are rows
     INFO("token index kind " << kind);
-    CHECK(recall(got, want) >= 0.9);
-    // results come from exact MaxSim, so each returned score matches brute force for that document
+    CHECK(recall(got, want) >= (sq_bits == 4 ? 0.8 : 0.9));
+    // results come from exact MaxSim (of decoded codes with SQ), so each returned score matches brute force
+    // for that document (within the codes' rounding)
+    const float tolerance = sq_bits == 8 ? 0.02f : sq_bits == 4 ? 0.2f : 1e-3f;
     const auto all = brute_force(d, kDocs, false);
     for (size_t q = 0; q < got.size(); ++q)
         for (const Neighbor& n : got[q]) {
             const auto it = std::find_if(all[q].begin(), all[q].end(), [&](auto& p) { return p.first == int64_t(n.index); });
             REQUIRE(it != all[q].end());
-            CHECK(std::abs(-n.distance - it->second) < 1e-3f * (1.0f + std::abs(it->second)));
+            CHECK(std::abs(-n.distance - it->second) < tolerance * (1.0f + std::abs(it->second)));
         }
+}
+
+TEST_CASE("MultiVectorIndex SQ token store settings", "[multi][sq]") {
+    const Data d;
+    FlatIndex flat(kDim, 1024, false, Metric::InnerProduct);
+    MultiVectorIndex over_floats(flat);
+    CHECK_THROWS_AS(over_floats.enable_sq(8), std::invalid_argument);  // the token index has the floats already
+
+    IVFIndex ivf(kDim, 100, 20, false, Metric::Cosine);
+    ivf.enable_sq(8);
+    ivf.train(d.docs.vecs, d.docs.vecs.size() / kDim, 10, 1);
+    MultiVectorIndex mv(ivf);
+    CHECK_THROWS_AS(mv.enable_sq(6), std::invalid_argument);
+    CHECK_THROWS_AS(mv.train(d.docs.vecs, d.docs.vecs.size() / kDim), std::logic_error);  // no SQ yet
+    mv.enable_sq(8);
+    CHECK_THROWS_AS(mv.add_batch(d.docs.vecs, d.docs.counts), std::logic_error);  // not trained
+    CHECK(mv.size() == 0);
+    CHECK(ivf.slots() == 0);
+    CHECK_THROWS_AS(mv.train({}, 0), std::invalid_argument);
+    mv.train(d.docs.vecs, d.docs.vecs.size() / kDim);
+    CHECK(mv.trained());
+    CHECK_THROWS_AS(mv.train(d.docs.vecs, d.docs.vecs.size() / kDim), std::logic_error);
+    CHECK_THROWS_AS(mv.enable_sq(4), std::logic_error);
+    mv.add_batch(d.docs.vecs, d.docs.counts);
+    // cosine: codes are of unit vectors, so scores stay within the query token count
+    for (const auto& row : mv.query_batch(d.queries.vecs, d.queries.counts, 5))
+        for (const Neighbor& n : row) CHECK(-n.distance <= 8.05f);
 }
 
 TEST_CASE("MultiVectorIndex filters by document", "[multi][filter]") {
@@ -285,10 +321,10 @@ TEST_CASE("MultiVectorIndex construction and settings", "[multi]") {
 
 TEST_CASE("MultiVectorIndex remove, compact and save keep documents and tokens aligned", "[multi][compact][serialize]") {
     const Data d;
-    const int kind = GENERATE(0, 1, 2);  // Flat, IVF-PQ (tokens stored here), HNSW
+    const int kind = GENERATE(0, 1, 2, 3);  // Flat, IVF-PQ (tokens stored here), HNSW, IVF-PQ with SQ4 codes stored here
     std::unique_ptr<DenseIndex> tokens;
     if (kind == 0) tokens = std::make_unique<FlatIndex>(kDim, 1024, false, Metric::InnerProduct);
-    if (kind == 1) {
+    if (kind == 1 || kind == 3) {
         auto ivf = std::make_unique<IVFIndex>(kDim, 100, 100, false, Metric::InnerProduct);
         ivf->enable_pq(8, 16, true);
         ivf->train(d.docs.vecs, d.docs.vecs.size() / kDim, 10, 1);
@@ -296,6 +332,10 @@ TEST_CASE("MultiVectorIndex remove, compact and save keep documents and tokens a
     }
     if (kind == 2) tokens = std::make_unique<HNSWIndex>(kDim, 16, 100, false, 5, Metric::InnerProduct);
     MultiVectorIndex mv(*tokens, 1'000'000, 1'000, true);
+    if (kind == 3) {
+        mv.enable_sq(4);   // odd code width: dim 16 packs into 8 bytes; compaction moves code rows
+        mv.train(d.docs.vecs, d.docs.vecs.size() / kDim);
+    }
     mv.add_batch(d.docs.vecs, d.docs.counts, d.ids.data(), d.group());
 
     std::vector<int64_t> gone;
@@ -341,6 +381,7 @@ TEST_CASE("MultiVectorIndex remove, compact and save keep documents and tokens a
         auto* m = dynamic_cast<MultiVectorIndex*>(loaded.get());
         REQUIRE(m);
         CHECK(m->mapped() == (mmap && kind == 1));
+        CHECK(m->sq_bits() == (kind == 3 ? 4 : 0));
         CHECK(m->token_k() == 1'000'000);
         CHECK(m->k_factor() == 1'000);
         CHECK(m->ids() == mv.ids());

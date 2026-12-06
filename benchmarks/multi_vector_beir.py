@@ -9,6 +9,8 @@ token blocks, so later runs skip it), then for each token index and
   - single-query latency (median over the test queries, one thread) and
     batch throughput (every query in one batch_query call, all threads),
   - memory of the token index plus the token vectors kept for exact scoring.
+A kind ending in +sq8 or +sq4 keeps those token vectors as 8- or 4-bit SQ codes
+(MultiVectorIndex.enable_sq) instead of floats.
 
     python benchmarks/multi_vector_beir.py scifact
     python benchmarks/multi_vector_beir.py fiqa --model answerdotai/answerai-colbert-small-v1
@@ -66,6 +68,7 @@ def exact_maxsim(doc_tokens, doc_counts, query_sets, k):
 
 
 def token_index(kind, dim, train):
+    kind = kind.split("+")[0]
     if kind == "flat":
         return qann.FlatIndex(dim, metric=IP)
     if kind == "hnsw":
@@ -85,7 +88,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("datasets", nargs="+")
     parser.add_argument("--model", default=MODEL)
-    parser.add_argument("--kinds", default="flat,ivf-pq-fs,hnsw")
+    parser.add_argument("--kinds", default="ivf-pq-fs,ivf-pq-fs+sq8,ivf-pq-fs+sq4,hnsw")
     parser.add_argument("--token-k", default="8,16,32,64")
     parser.add_argument("--k-factor", default="4,10")
     args = parser.parse_args()
@@ -104,11 +107,15 @@ def main():
         print(f"  exact MaxSim: nDCG@10 {qann.ndcg(exact, relevant, k=10):.4f}  "
               f"({(time.perf_counter() - t) / len(query_sets) * 1e3:.0f} ms/query brute force)")
 
-        print(f"  {'tokens':<10} {'token_k':>7} {'k_fac':>5} {'recall@10':>9} {'nDCG@10':>8} {'1q ms':>7} {'batch QPS':>9} {'MB':>7}")
+        print(f"  {'tokens':<14} {'token_k':>7} {'k_fac':>5} {'recall@10':>9} {'nDCG@10':>8} {'1q ms':>7} {'batch QPS':>9} {'MiB':>7}")
         for kind in args.kinds.split(","):
             tokens = token_index(kind, dim, doc_tokens)
             mv = qann.MultiVectorIndex(tokens)
             t = time.perf_counter()
+            if "+sq" in kind:
+                mv.enable_sq(int(kind.split("+sq")[1]))
+                rng = np.random.default_rng(1)
+                mv.train(doc_tokens[rng.choice(len(doc_tokens), min(len(doc_tokens), 200_000), replace=False)])
             mv.add(doc_sets)
             build = time.perf_counter() - t
             path = DATA / name / f"_mv_{kind}.qann"
@@ -130,7 +137,7 @@ def main():
                         times.append(time.perf_counter() - t)
                     qann.set_num_threads(0)
                     rec = np.mean([len(set(a) & set(b[:10])) / 10 for a, b in zip(ids.tolist(), exact.tolist())])
-                    print(f"  {kind:<10} {token_k:>7} {k_factor:>5} {rec:>9.4f} {qann.ndcg(ids, relevant, k=10):>8.4f} "
+                    print(f"  {kind:<14} {token_k:>7} {k_factor:>5} {rec:>9.4f} {qann.ndcg(ids, relevant, k=10):>8.4f} "
                           f"{statistics.median(times) * 1e3:>7.2f} {qps:>9.0f} {mb:>7.0f}")
 
 
