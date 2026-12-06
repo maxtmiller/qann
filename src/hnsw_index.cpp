@@ -90,6 +90,9 @@ void HNSWIndex::add_batch_impl(span<const float> vecs, size_t n, const int64_t* 
     if (sq_bits_ && !trained()) throw std::logic_error("train() has not been run yet");
     const uint32_t first = static_cast<uint32_t>(id_map_.slots());
     id_map_.add(n, ids);
+    // move_to_huge_pages only where an array was reallocated: a buffer that kept its place is
+    // advised already (to its capacity), and a small add would otherwise rescan gigabytes
+    const void* before[] = {data_.data(), codes_.data(), level0_.data()};
 
     if (sq_bits_) {
         codes_.resize(id_map_.slots() * code_bytes_);
@@ -105,13 +108,13 @@ void HNSWIndex::add_batch_impl(span<const float> vecs, size_t n, const int64_t* 
     update_norms(first);
 
     build(first, n);
-    move_to_huge_pages();
+    if (before[0] != data_.data() || before[1] != codes_.data() || before[2] != level0_.data()) move_to_huge_pages();
 }
 
 void HNSWIndex::move_to_huge_pages() {
-    detail::use_huge_pages(data_.data(), data_.size() * sizeof(float));
-    detail::use_huge_pages(codes_.data(), codes_.size());
-    detail::use_huge_pages(level0_.data(), level0_.size() * sizeof(uint32_t));
+    detail::use_huge_pages(data_.data(), data_.capacity() * sizeof(float));
+    detail::use_huge_pages(codes_.data(), codes_.capacity());
+    detail::use_huge_pages(level0_.data(), level0_.capacity() * sizeof(uint32_t));
 }
 
 void HNSWIndex::update_norms(uint32_t first) {
