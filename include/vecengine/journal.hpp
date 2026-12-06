@@ -64,6 +64,8 @@ public:
     uint64_t log_add_sparse(const SparseRows& rows, std::span<const int64_t> ids, const Metadata& metadata);
     uint64_t log_add_hybrid(std::span<const float> dense, const SparseRows& sparse, std::span<const int64_t> ids,
                             const Metadata& metadata);
+    uint64_t log_add_multi(std::span<const float> vecs, std::span<const uint32_t> counts, std::span<const int64_t> ids,
+                           const Metadata& metadata);
     uint64_t log_remove(std::span<const int64_t> ids);
     uint64_t log_update_metadata(std::span<const int64_t> ids, const Metadata& metadata);
     uint64_t log_add_column(const std::string& name, ColumnType type, const std::optional<Expr::Value>& value);

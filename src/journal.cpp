@@ -3,6 +3,7 @@
 #include "vecengine/hybrid_index.hpp"
 #include "vecengine/index.hpp"
 #include "vecengine/index_factory.hpp"
+#include "vecengine/multi_vector_index.hpp"
 #include "vecengine/sparse_index.hpp"
 
 #include <fcntl.h>
@@ -43,6 +44,7 @@ enum class Op : uint8_t {
     AddColumn = 6,
     AddColumnValues = 7,
     DropColumn = 8,
+    AddMulti = 9,
 };
 
 // CRC-32C (Castagnoli). With the CPU's CRC32C instruction where the build
@@ -279,6 +281,15 @@ void apply(IndexBase& index, Reader r) {
             const vector<int64_t> ids = r.vec<int64_t>();
             const Metadata md = r.metadata();
             check_ids(hybrid.add_batch(dense, rows.view(), index.custom_ids() ? ids.data() : nullptr, md), ids);
+            break;
+        }
+        case Op::AddMulti: {
+            auto& multi = index_as<MultiVectorIndex>(index);
+            const vector<float> vecs = r.vec<float>();
+            const vector<uint32_t> counts = r.vec<uint32_t>();
+            const vector<int64_t> ids = r.vec<int64_t>();
+            const Metadata md = r.metadata();
+            check_ids(multi.add_batch(vecs, counts, index.custom_ids() ? ids.data() : nullptr, md), ids);
             break;
         }
         case Op::Remove:
@@ -615,6 +626,18 @@ uint64_t Journal::log_add_hybrid(std::span<const float> dense, const SparseRows&
     w.pod(Op::AddHybrid);
     w.vec(dense);
     w.sparse(sparse);
+    w.vec(ids);
+    w.metadata(metadata);
+    return append(w.buf);
+}
+
+uint64_t Journal::log_add_multi(std::span<const float> vecs, std::span<const uint32_t> counts,
+                                std::span<const int64_t> ids, const Metadata& metadata) {
+    Writer w;
+    w.buf.reserve(64 + vecs.size_bytes() + counts.size_bytes() + ids.size_bytes());
+    w.pod(Op::AddMulti);
+    w.vec(vecs);
+    w.vec(counts);
     w.vec(ids);
     w.metadata(metadata);
     return append(w.buf);

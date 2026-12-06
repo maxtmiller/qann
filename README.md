@@ -78,6 +78,7 @@ Indexes come in two families, with one class per search algorithm:
 - Ids, deletion, metadata, filters and saving work the same in both families (`qann.IndexBase`).
 - `qann.Index` is the old name of `qann.DenseIndex` and still works.
 - `HybridIndex` combines a dense and a sparse index over the same documents; see [Hybrid search](#hybrid-search).
+- `MultiVectorIndex` holds a set of token vectors per document (ColBERT-style); see [Multi-vector search](#multi-vector-search).
 
 Methods every dense index has (sparse indexes take `scipy.sparse` matrices instead and have no `dim`):
 
@@ -424,6 +425,28 @@ ids, scores = qann.fuse([d, s], limit=10)
 - `"linear"`: each list's distances are rescaled per query to 1 (nearest) down to 0 (farthest returned), then summed with `weights`. With weights tuned on a few labeled queries it usually beats `"rrf"`.
 - Inputs are `query` or `batch_query` results, all 1D or all 2D (`"rrf"` also takes plain id arrays). Ids must mean the same document in every list.
 
+## Multi-vector search
+
+Late-interaction models (ColBERT, ColPali) embed a document as one vector per token or image patch, and score it against a query's token vectors with MaxSim: each query token's best inner product with any of the document's tokens, summed over the query tokens. A `MultiVectorIndex` stores those sets and searches them:
+
+```python
+tokens = qann.IVFIndex(128, nlist=4096, nprobe=16, metric=qann.Metric.InnerProduct)
+tokens.enable_pq(64, 16, fast_scan=True)
+tokens.train(sample_token_vectors)
+mv = qann.MultiVectorIndex(tokens, custom_ids=True)
+
+mv.add(doc_token_arrays, ids=doc_ids)          # a list with one (n_tokens, 128) array per document
+ids, scores = mv.query(query_tokens, 10)       # an (n_tokens, 128) array; highest MaxSim first
+ids, scores = mv.batch_query(list_of_query_arrays, 10, where="lang = 'en'")
+```
+
+- **How it searches:** every query token fetches its `token_k` nearest tokens from the token index (one batched call for all of them), each document those tokens belong to gets an estimated MaxSim (a query token that found none of its tokens counts its lowest fetched similarity), and the `k * k_factor` best estimates are re-scored with exact MaxSim. Scores are exact MaxSim; padding is `-1` / `-inf`.
+- **Token index:** any empty dense index with metric `InnerProduct` or `Cosine`, trained if it needs it, without custom ids, not a `RefineIndex`. IVF fast-scan is the compact choice. Tune it through `mv.tokens` (e.g. `mv.tokens.nprobe = 32`); adding to it directly raises `ValueError`.
+- **Token vectors for exact scoring** are read from the token index when it keeps floats (`FlatIndex`, `HNSWIndex`, IVF without PQ or SQ), and otherwise stored by the `MultiVectorIndex` (`stores_tokens`). `qann.load(path, mmap=True)` leaves those in the file.
+- **Settings,** saved with the index: `token_k` (default 128) and `k_factor` (default 10). Raise either for recall, lower for speed.
+- **Measured on BEIR SciFact with ColBERTv2** (1.5M token vectors): an IVF fast-scan token index at the defaults matches exact MaxSim's nDCG@10 (0.705 vs 0.706) at 8.7 ms per query on one thread. Token vectors take most of the memory (759 of 781 MB). [Results](https://github.com/maxtmiller/qann/blob/main/ARCHITECTURE.md#multi-vector-search).
+- Ids, metadata, `allowed` / `where` filters, `remove`, `compact`, `save` / `qann.load` and `persist` / `qann.open` work per document, as on any index. `num_tokens` counts the live documents' token vectors.
+
 ## Saving and loading
 
 ```python
@@ -451,7 +474,7 @@ index = qann.open("store/")    # after a restart or crash: last checkpoint + the
 - **Every write is logged:** adds, removes and metadata changes are appended to a write-ahead log with a CRC per record, and `persist(path, sync=True)` (the default) waits for each to reach disk. Concurrent writers share one fsync. `sync=False` leaves flushing to the OS: a crash can then lose the last writes, but never corrupts the store.
 - **Checkpoints keep the log short:** once the log passes 64 MiB and a quarter of the index's size, or on `index.checkpoint()`, the index is saved as a new checkpoint and the log starts empty. Training, `enable_pq` / `enable_sq` and `compact()` also checkpoint.
 - **Crash-safe:** `qann.open` replays the log onto the checkpoint and drops a record a crash cut short. `qann.open(path, mmap=True)` maps the checkpoint as `qann.load` does.
-- Query settings such as `nprobe` are saved by the next checkpoint, not logged. Persist a `RefineIndex` or `HybridIndex` itself, not the index it wraps.
+- Query settings such as `nprobe` are saved by the next checkpoint, not logged. Persist a `RefineIndex`, `HybridIndex` or `MultiVectorIndex` itself, not the index it wraps.
 
 A standalone `PQCodebook` has its own file: `pq.save(path)` and `qann.PQCodebook.load(path)`. `qann.load` is for indexes and refuses a codebook file (and the other way round).
 
