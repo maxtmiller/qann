@@ -15,6 +15,14 @@
 #include <string>
 #include <unordered_map>
 
+#ifdef VECENGINE_USE_BLAS
+#ifdef __APPLE__
+#include <Accelerate/Accelerate.h>
+#else
+#include <cblas.h>
+#endif
+#endif
+
 namespace vecengine {
 
 namespace {
@@ -133,6 +141,35 @@ uint32_t MultiVectorIndex::doc_of(uint32_t token) const noexcept {
 
 float MultiVectorIndex::maxsim(const float* q, size_t nq, uint32_t doc) const noexcept {
     const size_t d = dim();
+#ifdef VECENGINE_USE_BLAS
+    // every query token against every document token in one sgemm, then a max per query token.
+    // The rows are used in place when they are consecutive in memory, else decoded or copied
+    // into one block first.
+    const uint32_t first = first_token_[doc];
+    const size_t nt = first_token_[doc + 1] - first;
+    thread_local vector<float> rows, sims;
+    const float* block;
+    if (sq_bits_) {
+        rows.resize(nt * d);
+        for (size_t t = 0; t < nt; ++t) sq_.decode(codes_.data() + (first + t) * sq_.code_bytes(), rows.data() + t * d);
+        block = rows.data();
+    } else {
+        block = token_row(first);
+        bool consecutive = true;
+        for (size_t t = 1; t < nt && consecutive; ++t) consecutive = token_row(static_cast<uint32_t>(first + t)) == block + t * d;
+        if (!consecutive) {
+            rows.resize(nt * d);
+            for (size_t t = 0; t < nt; ++t) std::copy_n(token_row(static_cast<uint32_t>(first + t)), d, rows.data() + t * d);
+            block = rows.data();
+        }
+    }
+    sims.resize(nq * nt);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, static_cast<int>(nq), static_cast<int>(nt), static_cast<int>(d),
+                1.0f, q, static_cast<int>(d), block, static_cast<int>(d), 0.0f, sims.data(), static_cast<int>(nt));
+    float sum = 0.0f;
+    for (size_t i = 0; i < nq; ++i) sum += *std::max_element(sims.data() + i * nt, sims.data() + (i + 1) * nt);
+    return sum;
+#else
     thread_local vector<float> best, decoded;
     best.assign(nq, -std::numeric_limits<float>::infinity());
     if (sq_bits_) decoded.resize(d);
@@ -150,6 +187,7 @@ float MultiVectorIndex::maxsim(const float* q, size_t nq, uint32_t doc) const no
     float sum = 0.0f;
     for (float b : best) sum += b;
     return sum;
+#endif
 }
 
 vector<Neighbor> MultiVectorIndex::score_all(const float* q, size_t nq, size_t k, const detail::SlotFilter& filter) const {
