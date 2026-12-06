@@ -15,6 +15,14 @@
 #include <string>
 #include <unordered_map>
 
+#ifdef VECENGINE_USE_BLAS
+#ifdef __APPLE__
+#include <Accelerate/Accelerate.h>
+#else
+#include <cblas.h>
+#endif
+#endif
+
 namespace vecengine {
 
 namespace {
@@ -22,6 +30,17 @@ namespace {
 // k * factor, saturating instead of overflowing.
 size_t times(size_t k, size_t factor) {
     return k > std::numeric_limits<size_t>::max() / factor ? std::numeric_limits<size_t>::max() : k * factor;
+}
+
+// Whether exact scoring may call sgemm from parallel_for workers: not with a multi-threaded
+// OpenBLAS, which can't be told to stay on the calling thread for one call. Accelerate and
+// single-threaded BLAS builds may.
+bool sgemm_in_workers() {
+#if defined(VECENGINE_USE_BLAS) && defined(OPENBLAS_VERSION)
+    return openblas_get_num_threads() == 1;
+#else
+    return true;
+#endif
 }
 
 // Each count >= 1 and their sum * dim == floats; returns the sum.
@@ -131,8 +150,41 @@ uint32_t MultiVectorIndex::doc_of(uint32_t token) const noexcept {
     return static_cast<uint32_t>(std::upper_bound(first_token_.begin(), first_token_.end(), token) - first_token_.begin() - 1);
 }
 
-float MultiVectorIndex::maxsim(const float* q, size_t nq, uint32_t doc) const noexcept {
+float MultiVectorIndex::maxsim(const float* q, size_t nq, uint32_t doc, bool blas) const noexcept {
     const size_t d = dim();
+#ifdef VECENGINE_USE_BLAS
+    // every query token against every document token in one sgemm, then a max per query token.
+    // The rows are used in place when they are consecutive in memory, else decoded or copied
+    // into one block first.
+    if (blas) {
+    const uint32_t first = first_token_[doc];
+    const size_t nt = first_token_[doc + 1] - first;
+    thread_local vector<float> rows, sims;
+    const float* block;
+    if (sq_bits_) {
+        rows.resize(nt * d);
+        for (size_t t = 0; t < nt; ++t) sq_.decode(codes_.data() + (first + t) * sq_.code_bytes(), rows.data() + t * d);
+        block = rows.data();
+    } else {
+        block = token_row(first);
+        bool consecutive = true;
+        for (size_t t = 1; t < nt && consecutive; ++t) consecutive = token_row(static_cast<uint32_t>(first + t)) == block + t * d;
+        if (!consecutive) {
+            rows.resize(nt * d);
+            for (size_t t = 0; t < nt; ++t) std::copy_n(token_row(static_cast<uint32_t>(first + t)), d, rows.data() + t * d);
+            block = rows.data();
+        }
+    }
+    sims.resize(nq * nt);
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, static_cast<int>(nq), static_cast<int>(nt), static_cast<int>(d),
+                1.0f, q, static_cast<int>(d), block, static_cast<int>(d), 0.0f, sims.data(), static_cast<int>(nt));
+    float sum = 0.0f;
+    for (size_t i = 0; i < nq; ++i) sum += *std::max_element(sims.data() + i * nt, sims.data() + (i + 1) * nt);
+    return sum;
+    }
+#else
+    (void)blas;
+#endif
     thread_local vector<float> best, decoded;
     best.assign(nq, -std::numeric_limits<float>::infinity());
     if (sq_bits_) decoded.resize(d);
@@ -152,16 +204,18 @@ float MultiVectorIndex::maxsim(const float* q, size_t nq, uint32_t doc) const no
     return sum;
 }
 
-vector<Neighbor> MultiVectorIndex::score_all(const float* q, size_t nq, size_t k, const detail::SlotFilter& filter) const {
+vector<Neighbor> MultiVectorIndex::score_all(const float* q, size_t nq, size_t k, const detail::SlotFilter& filter,
+                                             bool blas) const {
     detail::TopK top(k);
     filter.for_each([&](uint32_t doc) {
-        const float dist = -maxsim(q, nq, doc);
+        const float dist = -maxsim(q, nq, doc, blas);
         if (dist < top.threshold()) top.push(dist, static_cast<size_t>(id_map_.label(doc)));
     });
     return top.take_sorted();
 }
 
-vector<Neighbor> MultiVectorIndex::rerank(const float* q, size_t nq, const vector<Neighbor>* hits, size_t k) const {
+vector<Neighbor> MultiVectorIndex::rerank(const float* q, size_t nq, const vector<Neighbor>* hits, size_t k,
+                                          bool blas) const {
     // the token index's *_impl distances: -(a . b), or squared L2 between unit vectors (2 - 2 cos)
     const bool cosine = metric() == Metric::Cosine;
     auto sim = [cosine](float dist) { return cosine ? 1.0f - 0.5f * dist : -dist; };
@@ -198,7 +252,7 @@ vector<Neighbor> MultiVectorIndex::rerank(const float* q, size_t nq, const vecto
     detail::TopK top(k);
     for (size_t c = 0; c < keep; ++c) {
         const uint32_t doc = estimates[c].second;
-        const float dist = -maxsim(q, nq, doc);
+        const float dist = -maxsim(q, nq, doc, blas);
         if (dist < top.threshold()) top.push(dist, static_cast<size_t>(id_map_.label(doc)));
     }
     return top.take_sorted();
@@ -218,10 +272,15 @@ vector<vector<Neighbor>> MultiVectorIndex::search(span<const float> queries, spa
     vector<size_t> first(n + 1, 0);
     for (size_t q = 0; q < n; ++q) first[q + 1] = first[q] + counts[q];
     const size_t d = dim();
+    // Several queries score in parallel_for workers, where a multi-threaded OpenBLAS would start its
+    // own threads inside each worker's sgemm: on a 4-core x86 VM that cut batch throughput 25%
+    // below the plain kernel, while single-threaded it was 46% above it. A single query runs on the
+    // calling thread, so BLAS threads have the cores to themselves.
+    const bool blas = n == 1 || sgemm_in_workers();
 
     // few enough allowed documents to score them all exactly, as step 3 would score that many anyway
     if (filter && filter->count <= times(k, k_factor_)) {
-        detail::parallel_for(n, [&](size_t q) { results[q] = score_all(prepared + first[q] * d, counts[q], k, *filter); });
+        detail::parallel_for(n, [&](size_t q) { results[q] = score_all(prepared + first[q] * d, counts[q], k, *filter, blas); });
         return results;
     }
 
@@ -238,7 +297,7 @@ vector<vector<Neighbor>> MultiVectorIndex::search(span<const float> queries, spa
     const size_t fetch = std::min(token_k_, filter ? token_filter.count : tokens_.size());
     const auto hits = tokens_.query_batch_impl({prepared, total * d}, total, fetch, filter ? &token_filter : nullptr);
 
-    detail::parallel_for(n, [&](size_t q) { results[q] = rerank(prepared + first[q] * d, counts[q], &hits[first[q]], k); });
+    detail::parallel_for(n, [&](size_t q) { results[q] = rerank(prepared + first[q] * d, counts[q], &hits[first[q]], k, blas); });
     return results;
 }
 

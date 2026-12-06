@@ -55,8 +55,10 @@ def test_exact_with_every_token_fetched(data):
     assert ids.dtype == np.int64 and scores.dtype == np.float32
 
     one_ids, one_scores = mv.query(data["queries"][2], 10)
+    # with a multi-threaded OpenBLAS one query scores with sgemm and a batch with the float kernel,
+    # so the two can differ in rounding
     np.testing.assert_array_equal(one_ids, ids[2])
-    np.testing.assert_array_equal(one_scores, scores[2])
+    np.testing.assert_allclose(one_scores, scores[2], rtol=1e-5)
 
 
 def test_fast_scan_token_index_recall(data):

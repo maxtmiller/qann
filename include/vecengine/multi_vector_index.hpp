@@ -155,14 +155,14 @@ private:
     // The document slot owning a token slot.
     uint32_t doc_of(uint32_t token) const noexcept;
 
-    // Exact MaxSim of a document slot for nq prepared query tokens.
-    float maxsim(const float* q, size_t nq, uint32_t doc) const noexcept;
+    // Exact MaxSim of a document slot for nq prepared query tokens; with blas (and a BLAS build) as one sgemm.
+    float maxsim(const float* q, size_t nq, uint32_t doc, bool blas) const noexcept;
 
-    // Exact top k among the filter's documents.
-    vector<Neighbor> score_all(const float* q, size_t nq, size_t k, const detail::SlotFilter& filter) const;
+    // Exact top k among the filter's documents; blas as in maxsim.
+    vector<Neighbor> score_all(const float* q, size_t nq, size_t k, const detail::SlotFilter& filter, bool blas) const;
 
-    // Steps 2 and 3 for one query, from its query tokens' fetched hits.
-    vector<Neighbor> rerank(const float* q, size_t nq, const vector<Neighbor>* hits, size_t k) const;
+    // Steps 2 and 3 for one query, from its query tokens' fetched hits; blas as in maxsim.
+    vector<Neighbor> rerank(const float* q, size_t nq, const vector<Neighbor>* hits, size_t k, bool blas) const;
 
     // query_batch() for every overload; filter is nullptr for an unfiltered query.
     vector<vector<Neighbor>> search(span<const float> queries, span<const uint32_t> counts, size_t k,

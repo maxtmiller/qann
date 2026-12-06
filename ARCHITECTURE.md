@@ -475,7 +475,7 @@ An `IndexBase` for late-interaction retrieval: each document is a set of token v
 - **Queries** run in three steps, a token-retrieval scheme in the style of XTR (Lee et al.) and PLAID (Santhanam et al.):
   1. every query token of the batch goes to the token index's `query_batch_impl` in one call (so IVF's batched coarse search applies), each for `token_k` tokens;
   2. per query, every document owning a fetched token gets an estimated MaxSim from the fetched similarities alone; a query token that fetched none of the document's tokens counts its lowest fetched similarity instead, an upper bound on what it would have found (XTR's missing similarity imputation);
-  3. the `k * k_factor` best estimates (`nth_element`) are scored with exact MaxSim, a token row at a time against every query token so each row is read once, and the best k kept with `TopK`.
+  3. the `k * k_factor` best estimates (`nth_element`) are scored with exact MaxSim, and the best k kept with `TopK`. With BLAS each document is one `cblas_sgemm` of the query tokens against its token rows (used in place when consecutive in memory, else decoded or copied into a thread-local block), then a max per query token; otherwise a token row at a time against every query token with the float kernel. A batch of several queries scores in `parallel_for` workers, and there a multi-threaded OpenBLAS (`openblas_get_num_threads() > 1`) would start its own threads inside every worker's call, so batches use the float kernel with it; single queries, Accelerate and single-threaded BLAS use sgemm. With such an OpenBLAS, `query()` and `batch_query()` scores can then differ in rounding (the two sum in different orders).
   Cosine queries are normalized once here and the token index's `*_impl` distances converted back (`1 - d / 2`). Results are `Neighbor`s with `distance = -MaxSim`, as `InnerProduct` reports `-(a . b)`.
 - **Filters** are per document. With at most `k * k_factor` allowed documents every one is scored exactly, without the token index (step 3 would score that many anyway). Otherwise the document filter becomes a token `SlotFilter` (each allowed document's token range) for step 1.
 - **Token vectors for step 3** come from the token index's `stored_vector()` when it `stores_vectors()` (Flat, HNSW without SQ, IVF without PQ or SQ), so floats aren't kept twice; otherwise a `VectorStore` here holds them, mapped from the file on an mmap load. `enable_pq` / `enable_sq` refuse once the token index has vectors, so which of the two holds them is fixed by the first add.
@@ -603,18 +603,18 @@ The README keeps to what each feature does and how to call it. This section hold
 
 | Token index | `token_k` | `k_factor` | Recall@10 | nDCG@10 | ms / query |
 | --- | --- | --- | --- | --- | --- |
-| IVF fast-scan (nlist 4,870, nprobe 16, m 64) | 32 | 10 | 0.759 | 0.693 | 8.9 |
-| | 128 | 4 | 0.711 | 0.695 | 5.0 |
-| | 128 | 10 (default) | 0.848 | 0.705 | 8.7 |
-| | 512 | 4 | 0.857 | 0.704 | 5.5 |
-| | 512 | 10 | 0.947 | 0.704 | 8.9 |
-| HNSW (M 16, ef_search 64) | 128 | 10 | 0.851 | 0.702 | 10.2 |
-| | 512 | 10 | 0.957 | 0.706 | 13.2 |
+| IVF fast-scan (nlist 4,870, nprobe 16, m 64) | 128 | 4 | 0.711 | 0.695 | 2.4 |
+| | 128 | 10 (default) | 0.848 | 0.705 | 3.2 |
+| | 512 | 4 | 0.857 | 0.704 | 3.2 |
+| | 512 | 10 | 0.947 | 0.704 | 4.1 |
+| HNSW (M 16, ef_search 64) | 128 | 10 | 0.848 | 0.706 | 3.4 |
+| | 512 | 10 | 0.957 | 0.706 | 8.2 |
 
 - **Exact quality at a fraction of the cost.** From `token_k` 128 with `k_factor` 10 the ranking scores the same nDCG@10 as exact MaxSim, although its recall@10 against exact MaxSim is 0.85: the swapped documents count about as often as relevant as the ones they replace.
-- **Step 3 dominates.** Fetching more tokens per query token is cheap on fast-scan (4.5 to 5.5 ms from `token_k` 32 to 512 at `k_factor` 4), while each extra document scored exactly costs about 286 x 33 inner products of 128 floats. Hence the default `token_k` 128.
+- **Exact scoring is one sgemm per document.** Scoring a token row at a time against every query token with the float kernel took 8.1 ms per query at the defaults, about 60 µs per document re-scored; one `cblas_sgemm` per document (Accelerate) takes it to 3.2 ms, with identical recall and nDCG, and batch throughput from 589 to 1,217 QPS. Steps 1 and 2 are now most of the time (2.4 ms at `k_factor` 4). Fetching more tokens is cheap on fast-scan, hence the default `token_k` 128.
+- **On x86 with OpenBLAS** (4-core VM1, synthetic ColBERT-shaped data: 5,000 documents of 200-371 unit 128-d tokens, 32-token queries, the same fast-scan settings), single queries at `k_factor` 10 went from 12.7-13.6 to 6.5-6.9 ms. Batches first ran 25% slower (214 to 160 QPS) because OpenBLAS started 4 threads inside each of the 4 workers' sgemm calls; with `OPENBLAS_NUM_THREADS=1` they ran 46% faster (312 QPS). OpenBLAS can't be told to stay single-threaded for one call, so batches now keep the float kernel when it is multi-threaded (189-212 QPS, level with before within the run-to-run spread).
 - **Memory is the token vectors.** The file is 781 MiB with fast-scan, of which 724 MiB are the float token vectors kept for step 3, and 918 MiB with HNSW (floats plus the graph).
-- **SQ codes for step 3 cost nothing at 8 bits.** With `enable_sq(8)` (trained on 200,000 sampled tokens) the same fast-scan index is 238 MiB (181 MiB of codes), and recall@10 and nDCG@10 match floats within 0.0014 at every setting above (0.847 / 0.705 at the defaults), at the same latency (8.3 vs 8.1 ms). 4 bits give 148 MiB, nDCG@10 still 0.704-0.705, but recall@10 0.007-0.036 lower and 15-18% slower: decoding 4-bit codes costs more than the memory it saves. Decoding happens once per token row and is reused for every query token.
+- **SQ codes for step 3 cost nothing at 8 bits.** With `enable_sq(8)` (trained on 200,000 sampled tokens) the same fast-scan index is 238 MiB (181 MiB of codes), and recall@10 and nDCG@10 match floats within 0.0014 at every setting above (0.847 / 0.705 at the defaults), at the same latency (3.2 ms at the defaults with sgemm, 8.3 vs 8.1 before it). 4 bits give 148 MiB, nDCG@10 still 0.704-0.705, but recall@10 0.007-0.036 lower and, measured before sgemm, 15-18% slower: decoding 4-bit codes costs more than the memory it saves. A document's codes are decoded once into a block for its sgemm.
 - A `FlatIndex` token index searches every token for every query token, 600 to 800 ms per query here: only for small collections.
 
 ### Inner product
