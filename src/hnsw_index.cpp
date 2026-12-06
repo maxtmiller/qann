@@ -90,9 +90,17 @@ void HNSWIndex::add_batch_impl(span<const float> vecs, size_t n, const int64_t* 
     if (sq_bits_ && !trained()) throw std::logic_error("train() has not been run yet");
     const uint32_t first = static_cast<uint32_t>(id_map_.slots());
     id_map_.add(n, ids);
-    // move_to_huge_pages only where an array was reallocated: a buffer that kept its place is
-    // advised already (to its capacity), and a small add would otherwise rescan gigabytes
-    const void* before[] = {data_.data(), codes_.data(), level0_.data()};
+    // A large add (at least doubling the index, as a first build does) is built off huge pages
+    // and moved there afterwards (see RowArray). A smaller one grows the arrays onto huge pages
+    // directly: moving them afterwards copies the whole array again (single adds into 300k x 512:
+    // 713-783 us against 544-558 us).
+    const bool large = n >= first;
+    if (!large) {
+        const size_t slots = id_map_.slots();
+        if (sq_bits_) detail::reserve_huge(codes_, slots * code_bytes_);
+        else detail::reserve_huge(data_, slots * dim_);
+        detail::reserve_huge(level0_, slots * (M0_ + 1));
+    }
 
     if (sq_bits_) {
         codes_.resize(id_map_.slots() * code_bytes_);
@@ -108,7 +116,7 @@ void HNSWIndex::add_batch_impl(span<const float> vecs, size_t n, const int64_t* 
     update_norms(first);
 
     build(first, n);
-    if (before[0] != data_.data() || before[1] != codes_.data() || before[2] != level0_.data()) move_to_huge_pages();
+    if (large) move_to_huge_pages();
 }
 
 void HNSWIndex::move_to_huge_pages() {

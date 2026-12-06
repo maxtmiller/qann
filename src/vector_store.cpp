@@ -48,6 +48,15 @@ void* huge_page_alloc(size_t bytes, bool advise) {
     return ::operator new(bytes);
 }
 
+void advise_huge_pages(void* p, size_t bytes) noexcept {
+#ifdef __linux__
+    if (bytes >= kHugePage) ::madvise(p, bytes, MADV_HUGEPAGE);
+#else
+    (void)p;
+    (void)bytes;
+#endif
+}
+
 void use_huge_pages(void* p, size_t bytes) noexcept {
 #ifdef __linux__
 #ifndef MADV_COLLAPSE

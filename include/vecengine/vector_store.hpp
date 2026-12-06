@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -73,6 +74,8 @@ void huge_page_free(void* p, size_t bytes) noexcept;
 // Moves [p, p + bytes), a block from huge_page_alloc, to huge pages now (Linux:
 // MADV_HUGEPAGE, then MADV_COLLAPSE where the kernel has it, 6.1+); elsewhere a no-op.
 void use_huge_pages(void* p, size_t bytes) noexcept;
+// Advises [p, p + bytes) MADV_HUGEPAGE on Linux, so pages not yet touched fault in as huge pages; elsewhere a no-op.
+void advise_huge_pages(void* p, size_t bytes) noexcept;
 
 // Allocator for large buffers read at random rows: re-ranking a 768-d set
 // touches one 3 KB row per candidate across gigabytes, and huge pages cut that
@@ -94,6 +97,19 @@ struct HugePageAllocator {
     template <class U>
     bool operator==(const HugePageAllocator<U, Advise>&) const noexcept { return true; }
 };
+
+// Grows v (from a non-advising HugePageAllocator) to hold at least n elements, advising the
+// new block for huge pages before the old elements are copied in, so it is on huge pages
+// without the second copy use_huge_pages would make. No-op while n fits.
+template <class T>
+void reserve_huge(vector<T, HugePageAllocator<T, false>>& v, size_t n) {
+    if (n <= v.capacity()) return;
+    vector<T, HugePageAllocator<T, false>> next;
+    next.reserve(std::max(n, 2 * v.capacity()));
+    advise_huge_pages(next.data(), next.capacity() * sizeof(T));
+    next.insert(next.end(), v.begin(), v.end());
+    v.swap(next);
+}
 
 // A RefineIndex's raw vectors, one row of dim floats per slot. Rows live in
 // RAM, or, for an index loaded with mmap, in the mapped file plus a RAM tail

@@ -104,8 +104,8 @@ public:
     bool trained() const noexcept { return quant_.dim() > 0; }
 
 private:
-    // Moves data_, codes_ and level0_ (to their capacity) to huge pages (see RowArray), after an add
-    // that reallocated one of them, a compact and a load.
+    // Moves data_, codes_ and level0_ (to their capacity) to huge pages (see RowArray), after a
+    // large add, a compact and a load.
     void move_to_huge_pages();
 
     // DenseIndex implementations: vectors already prepared for the metric.
