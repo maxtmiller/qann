@@ -156,3 +156,35 @@ def test_concurrent_queries_and_adds(data):
         t.join()
     assert not errors
     assert mv.size() == N + 20
+
+
+def test_sq_token_store(data, tmp_path):
+    all_tokens = np.concatenate(data["docs"])
+    tokens = qann.IVFIndex(DIM, nlist=100, nprobe=20, metric=IP)
+    tokens.enable_pq(8, 16, fast_scan=True)
+    tokens.train(all_tokens, seed=1)
+    mv = qann.MultiVectorIndex(tokens, token_k=32, custom_ids=True)
+    mv.persist(tmp_path / "store")
+    mv.enable_sq(8)
+    with pytest.raises(RuntimeError):  # logic_error: add before train
+        mv.add(data["docs"][:1], ids=[1])
+    mv.train(all_tokens)
+    assert mv.sq_bits == 8 and mv.trained and mv.stores_tokens
+    mv.add(data["docs"], ids=data["ids"])
+    ids, scores = mv.batch_query(data["queries"], 10)
+    want, want_scores = brute_force(data, 10)
+    hits = sum(len(set(a) & set(b)) for a, b in zip(ids.tolist(), want))
+    assert hits / (10 * NQ) >= 0.9
+    np.testing.assert_allclose(scores[:, 0], np.array(want_scores)[:, 0], rtol=0.02)
+
+    path = tmp_path / "sq.qann"
+    mv.save(path)
+    loaded = qann.load(path, mmap=True)
+    assert loaded.sq_bits == 8 and not loaded.mapped
+    np.testing.assert_array_equal(loaded.batch_query(data["queries"], 10)[0], ids)
+    reopened = qann.open(tmp_path / "store")
+    assert reopened.sq_bits == 8
+    np.testing.assert_array_equal(reopened.batch_query(data["queries"], 10)[0], ids)
+
+    with pytest.raises(ValueError):
+        qann.MultiVectorIndex(qann.FlatIndex(DIM, metric=IP)).enable_sq(8)

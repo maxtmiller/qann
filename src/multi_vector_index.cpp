@@ -73,6 +73,27 @@ void MultiVectorIndex::set_k_factor(size_t k_factor) {
     k_factor_ = k_factor;
 }
 
+void MultiVectorIndex::enable_sq(int bits) {
+    if (bits != 4 && bits != 8) throw std::invalid_argument("bits must be 4 or 8");
+    if (slots() > 0 || trained()) throw std::logic_error("enable_sq must be called before train() and any add");
+    if (tokens_.stores_vectors())
+        throw std::invalid_argument("the token index stores the token vectors as floats already; enable PQ or SQ on it "
+                                    "first, or leave the MultiVectorIndex reading them from it");
+    sq_bits_ = bits;
+    sq_.bits = bits;
+}
+
+void MultiVectorIndex::train(span<const float> vectors, size_t num_vectors) {
+    if (!sq_bits_) throw std::logic_error("train() is only needed with enable_sq()");
+    if (slots() > 0) throw std::logic_error("train() cannot be called after add()");
+    if (trained()) throw std::logic_error("train() has already been called");
+    if (num_vectors == 0) throw std::invalid_argument("training set must not be empty");
+    if (vectors.size() != num_vectors * dim()) throw std::invalid_argument("training vectors must be num_vectors * dim floats");
+    // learn the ranges of the same unit vectors that adds will store
+    if (metric() == Metric::Cosine) sq_.train(tokens_.normalize_rows(vectors, num_vectors), num_vectors, dim());
+    else sq_.train(vectors, num_vectors, dim());
+}
+
 vector<int64_t> MultiVectorIndex::add_batch(span<const float> vecs, span<const uint32_t> counts, const int64_t* ids,
                                             const Metadata& metadata) {
     // check everything before changing anything, so a throw adds nothing
@@ -80,6 +101,7 @@ vector<int64_t> MultiVectorIndex::add_batch(span<const float> vecs, span<const u
     const size_t total = check_counts(counts, vecs.size(), dim(), "document");
     if (total > size_t{UINT32_MAX} - first_token_.back())
         throw std::invalid_argument("a MultiVectorIndex holds at most 2^32 - 1 token vectors");
+    if (sq_bits_ && !trained()) throw std::logic_error("enable_sq() needs train() before the first add");
     id_map_.check(n, ids);
     metadata_.check(n, metadata);
     detail::FloatRows unit;
@@ -89,7 +111,13 @@ vector<int64_t> MultiVectorIndex::add_batch(span<const float> vecs, span<const u
     // the token index can still refuse (an untrained IVFIndex), but before it changes anything
     const size_t first = slots();
     tokens_.add_batch_impl(prepared, total, nullptr);
-    if (!tokens_.stores_vectors()) store_.append(prepared);
+    if (sq_bits_) {
+        const size_t bytes = sq_.code_bytes(), before = codes_.size();
+        codes_.resize(before + total * bytes);
+        detail::parallel_for(total, [&](size_t t) { sq_.encode(prepared.data() + t * dim(), codes_.data() + before + t * bytes); });
+    } else if (!tokens_.stores_vectors()) {
+        store_.append(prepared);
+    }
     for (uint32_t c : counts) first_token_.push_back(first_token_.back() + c);
     id_map_.add(n, ids);
     metadata_.append(first, n, metadata);
@@ -105,11 +133,18 @@ uint32_t MultiVectorIndex::doc_of(uint32_t token) const noexcept {
 
 float MultiVectorIndex::maxsim(const float* q, size_t nq, uint32_t doc) const noexcept {
     const size_t d = dim();
-    thread_local vector<float> best;
+    thread_local vector<float> best, decoded;
     best.assign(nq, -std::numeric_limits<float>::infinity());
-    // one token row at a time against every query token, so each row is read from memory once
+    if (sq_bits_) decoded.resize(d);
+    // one token row at a time against every query token, so each row is read (and decoded) once
     for (uint32_t t = first_token_[doc]; t < first_token_[doc + 1]; ++t) {
-        const float* row = token_row(t);
+        const float* row;
+        if (sq_bits_) {
+            sq_.decode(codes_.data() + size_t{t} * sq_.code_bytes(), decoded.data());
+            row = decoded.data();
+        } else {
+            row = token_row(t);
+        }
         for (size_t i = 0; i < nq; ++i) best[i] = std::max(best[i], inner_product(q + i * d, row, d));
     }
     float sum = 0.0f;
@@ -255,7 +290,16 @@ size_t MultiVectorIndex::compact() {
         first.push_back(next);
     }
     tokens_.compact_as_base();
-    if (!tokens_.stores_vectors()) store_.compact(token_remap, next);
+    if (sq_bits_) {
+        const size_t bytes = sq_.code_bytes();
+        for (size_t t = 0; t < token_remap.size(); ++t)   // new slots never pass old ones, so this moves rows down in place
+            if (token_remap[t] != detail::IdMap::kRemoved && token_remap[t] != t)
+                std::copy_n(codes_.data() + t * bytes, bytes, codes_.data() + size_t{token_remap[t]} * bytes);
+        codes_.resize(size_t{next} * bytes);
+        codes_.shrink_to_fit();
+    } else if (!tokens_.stores_vectors()) {
+        store_.compact(token_remap, next);
+    }
     first_token_ = std::move(first);
     metadata_.compact(remap);
     return remap.size() - id_map_.slots();
@@ -269,9 +313,16 @@ void MultiVectorIndex::save(std::ostream& out) const {
     write_pod(out, static_cast<uint64_t>(id_map_.slots()));
     tokens_.save(out);
     write_vec(out, first_token_);
-    const bool own = !tokens_.stores_vectors();
-    write_pod(out, static_cast<uint8_t>(own));
-    if (own) store_.save(out);
+    // where step 3's token vectors are: 0 the token index, 1 floats here, 2 SQ codes here
+    const uint8_t storage = sq_bits_ ? 2 : tokens_.stores_vectors() ? 0 : 1;
+    write_pod(out, storage);
+    if (storage == 1) store_.save(out);
+    if (storage == 2) {
+        write_pod(out, static_cast<uint8_t>(sq_bits_));
+        write_vec(out, sq_.vmin);
+        write_vec(out, sq_.step);
+        write_vec(out, codes_);
+    }
     id_map_.save(out);
     metadata_.save(out);
 }
@@ -303,12 +354,28 @@ std::unique_ptr<MultiVectorIndex> MultiVectorIndex::load_body(std::istream& in, 
     for (size_t d = 0; ordered && d < count; ++d) ordered = first[d] < first[d + 1];
     if (!ordered) throw std::runtime_error("corrupt file: invalid MultiVectorIndex token ranges");
 
-    const auto own = read_pod<uint8_t>(in);
-    if (own != static_cast<uint8_t>(!tokens->stores_vectors()))
+    const auto storage = read_pod<uint8_t>(in);
+    if (storage > 2 || (storage == 0) != tokens->stores_vectors())
         throw std::runtime_error("corrupt file: MultiVectorIndex token storage doesn't match its token index");
     const size_t token_k_value = token_k, k_factor_value = k_factor;
     auto index = std::unique_ptr<MultiVectorIndex>(new MultiVectorIndex(std::move(tokens), token_k_value, k_factor_value));
-    if (own) index->store_ = VectorStore::load(in, version, first.back(), index->dim(), ctx);
+    const size_t dim = index->dim();
+    if (storage == 1) index->store_ = VectorStore::load(in, version, first.back(), dim, ctx);
+    if (storage == 2) {
+        const auto bits = read_pod<uint8_t>(in);
+        if (bits != 4 && bits != 8) throw std::runtime_error("corrupt file: invalid MultiVectorIndex SQ bits");
+        index->sq_bits_ = bits;
+        index->sq_.bits = bits;
+        index->sq_.vmin = read_vec<float>(in, dim);
+        index->sq_.step = read_vec<float>(in, dim);
+        const size_t ranges = index->sq_.vmin.size();
+        if (index->sq_.step.size() != ranges || (ranges != dim && !(ranges == 0 && first.back() == 0)))
+            throw std::runtime_error("corrupt file: invalid MultiVectorIndex SQ ranges");
+        const uint64_t code_bytes = bits == 8 ? dim : (dim + 1) / 2;
+        index->codes_ = read_vec<uint8_t>(in, uint64_t{first.back()} * code_bytes);
+        if (index->codes_.size() != uint64_t{first.back()} * code_bytes)
+            throw std::runtime_error("corrupt file: invalid MultiVectorIndex SQ codes");
+    }
     index->first_token_ = std::move(first);
     index->id_map_ = IdMap::load(in, count, version);
     index->metadata_ = MetadataStore::load(in, count);

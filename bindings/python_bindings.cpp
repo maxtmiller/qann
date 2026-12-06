@@ -1624,6 +1624,32 @@ NB_MODULE(qann, m) {
                      "Whether token vectors for exact scoring are kept here (the token index holds only codes)")
         .def_prop_ro("mapped", &vecengine::MultiVectorIndex::mapped,
                      "Whether the token vectors kept here are mapped from the loaded file (qann.load(..., mmap=True))")
+        .def("enable_sq", [](vecengine::MultiVectorIndex& self, int bits) { write_locked(self, [&] {
+                 journal_for_write(self);
+                 self.enable_sq(bits);
+                 checkpoint_if_persisted(self);
+             }); },
+             nb::arg("bits") = 8,
+             "Keep the token vectors for exact re-scoring as scalar codes of 8 bits (4x smaller than floats) or 4 "
+             "bits (8x smaller) per dimension. Call before train() and add(), with a token index that keeps only "
+             "codes itself (IVF with PQ or SQ, HNSW with SQ). Re-scoring becomes approximate")
+        .def("train",
+             [](vecengine::MultiVectorIndex& self, FloatMatrix data) {
+                 if (data.shape(1) != self.dim())
+                     throw std::invalid_argument("training vector dimension does not match index dimension");
+                 write_locked(self, [&] {
+                     journal_for_write(self);
+                     self.train(std::span<const float>(data.data(), data.size()), data.shape(0));
+                     checkpoint_if_persisted(self);
+                 });
+             },
+             nb::arg("data"),
+             "Learn the SQ ranges from an (n, dim) sample of token vectors; needed once after enable_sq(), before "
+             "any add. Later vectors outside the ranges are clamped, so the sample should cover the data")
+        .def_prop_ro("sq_bits", [](const vecengine::MultiVectorIndex& self) { return read_locked(self, [&] { return self.sq_bits(); }); },
+                     "Bits per dimension of the stored token codes: 4 or 8, or 0 without enable_sq()")
+        .def_prop_ro("trained", [](const vecengine::MultiVectorIndex& self) { return read_locked(self, [&] { return self.trained(); }); },
+                     "Whether train() has run (always False without enable_sq())")
         .def("dim", &vecengine::MultiVectorIndex::dim, "Token vector dimension");
 
     nb::enum_<vecengine::IndexType>(m, "IndexType")

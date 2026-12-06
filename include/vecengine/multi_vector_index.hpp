@@ -2,6 +2,7 @@
 
 #include "vecengine/index.hpp"
 #include "vecengine/id_map.hpp"
+#include "vecengine/sq.hpp"
 #include "vecengine/vector_store.hpp"
 
 #include <cstddef>
@@ -39,7 +40,9 @@ using std::vector;
 //
 // The token vectors for step 3 are read from the token index when it stores
 // them as floats (FlatIndex, HNSWIndex without SQ), and are otherwise stored
-// here, in RAM or mapped from the file it was loaded from.
+// here: as floats, in RAM or mapped from the file it was loaded from, or with
+// enable_sq() as 8- or 4-bit codes per dimension (see detail::SQ), 4x or 8x
+// smaller, so step 3 scores approximately.
 //
 // User ids and metadata are per document and live here. The token index gets
 // plain slots; a document's tokens take consecutive token slots.
@@ -102,10 +105,32 @@ public:
     // Token vectors of the live documents.
     size_t num_tokens() const noexcept { return tokens_.size(); }
 
-    // Whether the token vectors for exact scoring are stored here (the token
-    // index keeps only codes), and whether they are mapped from the loaded file.
-    bool stores_tokens() const noexcept { return !tokens_.stores_vectors(); }
+    // Whether the token vectors for step 3 are stored here (the token index
+    // keeps only codes), and whether they are mapped from the loaded file
+    // (only floats are; SQ codes are read in).
+    bool stores_tokens() const noexcept { return sq_bits_ != 0 || !tokens_.stores_vectors(); }
     bool mapped() const noexcept { return store_.mapped(); }
+
+    // Stores the token vectors for step 3 as SQ codes of 4 or 8 bits per
+    // dimension instead of floats. Call before train() and any add, with a
+    // token index that keeps only codes itself (IVF with PQ or SQ, HNSW with
+    // SQ: configure it first). Throws std::invalid_argument on other bits or
+    // a token index that stores floats, std::logic_error after train() or an add.
+    void enable_sq(int bits = 8);
+
+    // Bits per dimension of the stored codes: 4 or 8, or 0 without enable_sq().
+    int sq_bits() const noexcept { return sq_bits_; }
+
+    // Learns each dimension's SQ range from num_vectors (>= 1) sample token
+    // vectors (num_vectors * dim() floats); later vectors outside it are
+    // clamped to its ends. Call once, after enable_sq() and before any add.
+    // Throws std::logic_error without SQ, when already trained or after an
+    // add, and std::invalid_argument when num_vectors is 0 or, under
+    // Metric::Cosine, on a zero row.
+    void train(span<const float> vectors, size_t num_vectors);
+
+    // Whether train() has run (always false without SQ).
+    bool trained() const noexcept { return sq_.dim() > 0; }
 
     // The wrapped token index, e.g. to tune nprobe or ef_search on a loaded index.
     DenseIndex& tokens() noexcept { return tokens_; }
@@ -151,9 +176,12 @@ private:
     size_t token_k_;
     size_t k_factor_;
     vector<uint32_t> first_token_{0};  // document slot d owns token slots [first_token_[d], first_token_[d + 1])
-    // token rows when !tokens_.stores_vectors(), else empty; enable_pq / enable_sq refuse once the
-    // token index has vectors, so which of the two holds them never changes after the first add
+    // token rows as floats when !tokens_.stores_vectors() and SQ is off, else empty; enable_pq /
+    // enable_sq refuse once the token index has vectors, so where rows live never changes after the first add
     detail::VectorStore store_;
+    int sq_bits_ = 0;
+    detail::SQ sq_;
+    vector<uint8_t> codes_;            // sq_.code_bytes() per token slot when sq_bits_ != 0
     detail::IdMap id_map_;
 };
 
