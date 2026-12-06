@@ -12,7 +12,25 @@ QaNN (**Q**uantized **N**earest **N**eighbors) is a Python library for fast near
 
 ![Recall against queries per second on glove-100-angular for qann, hnswlib and FAISS](https://raw.githubusercontent.com/maxtmiller/qann/main/docs/images/ann-glove-100-angular.png)
 
-GloVe-100 (1.2M word vectors, angular) on [ann-benchmarks](https://github.com/erikbern/ann-benchmarks): recall@10 against queries per second, one query at a time on one thread of an AMD EPYC 9J14 (Zen 4) VM; up and to the right is better. qann 0.1.0a34, hnswlib 0.8.0, faiss-cpu 1.14.3. Each line is that library's fastest index on this dataset: qann's IVF fast-scan with re-ranking (`qann-ivf-fastscan`), hnswlib's HNSW and FAISS's IVF-PQ fast-scan. qann's own HNSW, left out for readability, ran just ahead of hnswlib. The harness and configs are on the [`external-benchmarks`](https://github.com/maxtmiller/qann/tree/external-benchmarks/benchmarks/external) branch.
+GloVe-100 (1.2M word vectors, angular) on [ann-benchmarks](https://github.com/erikbern/ann-benchmarks): recall@10 against queries per second, one query at a time on one thread of an AMD EPYC 9J14 (Zen 4) VM; up and to the right is better. qann 0.1.0a35, hnswlib 0.8.0, faiss-cpu 1.14.3. Each line is that library's fastest index on this dataset: qann's IVF fast-scan with re-ranking (`qann-ivf-fastscan`), hnswlib's HNSW and FAISS's IVF-PQ fast-scan. qann's own HNSW, left out for readability, ran 1.2-1.3x faster than hnswlib from recall 0.9 to 0.99. The harness and configs are on the [`external-benchmarks`](https://github.com/maxtmiller/qann/tree/external-benchmarks/benchmarks/external) branch.
+
+### Embedding datasets
+
+On [VIBE](https://github.com/vector-index-bench/vibe)'s embedding sets (k = 100, one thread, same VM), queries per second relative to the other library at the same recall:
+
+| dataset | dims | IVF fast-scan vs FAISS fast-scan<br>recall 0.9 / 0.95 / 0.99 | HNSW vs hnswlib<br>recall 0.9 / 0.95 / 0.99 |
+| --- | --- | --- | --- |
+| agnews-mxbai | 1024 | 1.37x / 1.59x / 2.68x | 1.05x / 1.19x / 1.25x |
+| arxiv-nomic | 768 | 1.07x / 1.22x / 1.04x | 1.14x / 1.17x / 1.17x |
+| glove-200 | 200 | 1.26x / 1.24x / – | 1.26x / 1.34x / – |
+| gooaq-distilroberta | 768 | 1.10x / 1.03x / 1.05x | 1.00x / 1.11x / 1.10x |
+| imagenet-clip | 512 | 1.19x / 1.39x / 1.07x | 1.27x / 1.07x / 1.19x |
+| inaturalist-resnet | 2048 | 1.51x / 1.48x / 1.31x | 1.14x / 1.07x / 1.25x |
+| landmark-dino | 768 | 1.18x / 1.18x / 1.07x | 1.09x / 1.34x / 1.32x |
+| landmark-nomic | 768 | 1.41x / 1.17x / 1.22x | 0.82x / 1.03x / 1.42x |
+| yahoo-minilm | 384 | 1.46x / 1.15x / 1.19x | 1.17x / 1.06x / 1.17x |
+
+On the two inner-product sets (llama-128, yi-128) neither FAISS's fast-scan nor hnswlib reaches recall 0.8; qann's fast-scan reaches 0.99. qann's HNSW at landmark-nomic recall 0.9 is a threshold effect: its cheapest setting there stops at 0.898. FAISS, hnswlib and qann's fast-scan ran in one session, qann's HNSW three days later on the same VM.
 
 ## Install
 
