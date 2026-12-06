@@ -35,15 +35,41 @@ constexpr size_t kHugePage = size_t{2} << 20;
 
 } // namespace
 
-void* huge_page_alloc(size_t bytes) {
+void* huge_page_alloc(size_t bytes, bool advise) {
 #ifdef __linux__
     if (bytes >= kHugePage) {
         void* p = ::operator new(bytes, std::align_val_t{kHugePage});
-        ::madvise(p, bytes, MADV_HUGEPAGE); // advice only: without THP it fails and the pages stay 4 KB
+        if (advise) ::madvise(p, bytes, MADV_HUGEPAGE); // advice only: without THP it fails and the pages stay 4 KB
         return p;
     }
+#else
+    (void)advise;
 #endif
     return ::operator new(bytes);
+}
+
+void advise_huge_pages(void* p, size_t bytes) noexcept {
+#ifdef __linux__
+    if (bytes >= kHugePage) ::madvise(p, bytes, MADV_HUGEPAGE);
+#else
+    (void)p;
+    (void)bytes;
+#endif
+}
+
+void use_huge_pages(void* p, size_t bytes) noexcept {
+#ifdef __linux__
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
+    if (bytes < kHugePage) return;
+    ::madvise(p, bytes, MADV_HUGEPAGE);
+    // without this, khugepaged converts the pages slowly over minutes; older kernels reject it (EINVAL) and leave that
+    ::madvise(p, bytes, MADV_COLLAPSE);
+#else
+    (void)p;
+    (void)bytes;
+#endif
 }
 
 void huge_page_free(void* p, size_t bytes) noexcept {

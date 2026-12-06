@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -64,26 +65,51 @@ void read_pad(std::istream& in, uint64_t align);
 // multiple of align.
 const char* map_next(std::istream& in, const MappedFile& file, uint64_t bytes, size_t align);
 
-// Allocates bytes; on Linux a block of 2 MB or more is 2 MB aligned and advised
-// MADV_HUGEPAGE, since most distros only give huge pages to memory that asks.
-void* huge_page_alloc(size_t bytes);
-// Frees what huge_page_alloc(bytes) returned.
+// Allocates bytes; on Linux a block of 2 MB or more is 2 MB aligned and, with
+// advise, advised MADV_HUGEPAGE, since most distros only give huge pages to memory that asks.
+void* huge_page_alloc(size_t bytes, bool advise);
+// Frees what huge_page_alloc(bytes, ...) returned.
 void huge_page_free(void* p, size_t bytes) noexcept;
+
+// Moves [p, p + bytes), a block from huge_page_alloc, to huge pages now (Linux:
+// MADV_HUGEPAGE, then MADV_COLLAPSE where the kernel has it, 6.1+); elsewhere a no-op.
+void use_huge_pages(void* p, size_t bytes) noexcept;
+// Advises [p, p + bytes) MADV_HUGEPAGE on Linux, so pages not yet touched fault in as huge pages; elsewhere a no-op.
+void advise_huge_pages(void* p, size_t bytes) noexcept;
 
 // Allocator for large buffers read at random rows: re-ranking a 768-d set
 // touches one 3 KB row per candidate across gigabytes, and huge pages cut that
-// cost about 25% on landmark-dino (x86), mostly page walks.
-template <class T>
+// cost about 25% on landmark-dino (x86), mostly page walks. Advise false only
+// aligns, for buffers that are written in parallel first and moved to huge
+// pages afterwards with use_huge_pages (see HNSWIndex).
+template <class T, bool Advise = true>
 struct HugePageAllocator {
     using value_type = T;
+    template <class U>
+    struct rebind {
+        using other = HugePageAllocator<U, Advise>;
+    };
     HugePageAllocator() noexcept = default;
     template <class U>
-    HugePageAllocator(const HugePageAllocator<U>&) noexcept {}
-    T* allocate(size_t n) { return static_cast<T*>(huge_page_alloc(n * sizeof(T))); }
+    HugePageAllocator(const HugePageAllocator<U, Advise>&) noexcept {}
+    T* allocate(size_t n) { return static_cast<T*>(huge_page_alloc(n * sizeof(T), Advise)); }
     void deallocate(T* p, size_t n) noexcept { huge_page_free(p, n * sizeof(T)); }
     template <class U>
-    bool operator==(const HugePageAllocator<U>&) const noexcept { return true; }
+    bool operator==(const HugePageAllocator<U, Advise>&) const noexcept { return true; }
 };
+
+// Grows v (from a non-advising HugePageAllocator) to hold at least n elements, advising the
+// new block for huge pages before the old elements are copied in, so it is on huge pages
+// without the second copy use_huge_pages would make. No-op while n fits.
+template <class T>
+void reserve_huge(vector<T, HugePageAllocator<T, false>>& v, size_t n) {
+    if (n <= v.capacity()) return;
+    vector<T, HugePageAllocator<T, false>> next;
+    next.reserve(std::max(n, 2 * v.capacity()));
+    advise_huge_pages(next.data(), next.capacity() * sizeof(T));
+    next.insert(next.end(), v.begin(), v.end());
+    v.swap(next);
+}
 
 // A RefineIndex's raw vectors, one row of dim floats per slot. Rows live in
 // RAM, or, for an index loaded with mmap, in the mapped file plus a RAM tail
