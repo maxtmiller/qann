@@ -27,6 +27,7 @@
 #include "vecengine/hnsw_index.hpp"
 #include "vecengine/metadata.hpp"
 #include "vecengine/metrics.hpp"
+#include "vecengine/multi_vector_index.hpp"
 #include "vecengine/pq.hpp"
 #include "vecengine/refine_index.hpp"
 #include "vecengine/inverted_index.hpp"
@@ -102,6 +103,8 @@ static void lock_into(std::vector<Lock>& locks, const vecengine::IndexBase& inde
     } else if (auto* hybrid = dynamic_cast<const vecengine::HybridIndex*>(&index)) {
         lock_into(locks, hybrid->dense());
         lock_into(locks, hybrid->sparse());
+    } else if (auto* multi = dynamic_cast<const vecengine::MultiVectorIndex*>(&index)) {
+        lock_into(locks, multi->tokens());
     }
 }
 
@@ -308,14 +311,14 @@ static double mean_rank_score(vecengine::RankMetric metric, nb::handle ids, nb::
     return sum / static_cast<double>(rows);
 }
 
-// Changing an index a RefineIndex or HybridIndex wraps directly would
+// Changing an index a RefineIndex, HybridIndex or MultiVectorIndex wraps directly would
 // misalign the two (an add would give it a vector the wrapper has no slot
 // for), so it is refused. Called with the index locked, since a wrapper sets
 // the flag under it.
 static void refuse_if_wrapped(const vecengine::IndexBase& self, const char* what) {
     if (self.wrapped())
-        throw std::invalid_argument(std::string("cannot ") + what + " on an index wrapped by a RefineIndex or "
-                                    "HybridIndex; " + what + " through the wrapper instead");
+        throw std::invalid_argument(std::string("cannot ") + what + " on an index wrapped by a RefineIndex, "
+                                    "HybridIndex or MultiVectorIndex; " + what + " through the wrapper instead");
 }
 
 // qann.field(name): a column to compare; its operators build Expr filters.
@@ -729,6 +732,47 @@ hybrid_search(const vecengine::HybridIndex& self, std::span<const float> q, cons
         if (!where) return self.query_batch(q, sparse.view(), k, ids);
         if (!allowed_ids) return self.query_batch(q, sparse.view(), k, *where);
         return self.query_batch(q, sparse.view(), k, *where, ids);
+    });
+}
+
+// Token vector sets as one (sum of rows, dim) block plus each set's row count.
+struct TokenSets {
+    std::vector<float> vecs;
+    std::vector<uint32_t> counts;
+};
+
+static TokenSets as_token_sets(const std::vector<FloatMatrix>& sets, std::size_t dim, const char* what) {
+    TokenSets out;
+    std::size_t total = 0;
+    for (const FloatMatrix& m : sets) {
+        if (m.shape(1) != dim) throw std::invalid_argument(std::string(what) + " token vector dimension does not match index dimension");
+        if (m.shape(0) == 0) throw std::invalid_argument(std::string("every ") + what + " needs at least one token vector");
+        if (m.shape(0) > UINT32_MAX) throw std::invalid_argument(std::string("a ") + what + " has too many token vectors");
+        total += m.shape(0);
+    }
+    out.vecs.reserve(total * dim);
+    out.counts.reserve(sets.size());
+    for (const FloatMatrix& m : sets) {
+        out.vecs.insert(out.vecs.end(), m.data(), m.data() + m.size());
+        out.counts.push_back(static_cast<uint32_t>(m.shape(0)));
+    }
+    return out;
+}
+
+// MultiVectorIndex.query_batch with whichever of allowed and where are given.
+static std::vector<std::vector<vecengine::Neighbor>>
+multi_search(const vecengine::MultiVectorIndex& self, const TokenSets& q, std::size_t k, std::optional<IdsArg> allowed,
+             std::optional<WhereArg> where_arg) {
+    const std::optional<vecengine::Expr> where = to_expr(where_arg);
+    std::optional<IdVector> allowed_ids;
+    if (allowed) allowed_ids = as_ids(*allowed);
+    return read_locked(self, [&] {
+        if (!allowed_ids && !where) return self.query_batch(q.vecs, q.counts, k);
+        const std::span<const int64_t> ids = allowed_ids ? std::span<const int64_t>(allowed_ids->data(), allowed_ids->shape(0))
+                                                         : std::span<const int64_t>();
+        if (!where) return self.query_batch(q.vecs, q.counts, k, ids);
+        if (!allowed_ids) return self.query_batch(q.vecs, q.counts, k, *where);
+        return self.query_batch(q.vecs, q.counts, k, *where, ids);
     });
 }
 
@@ -1480,6 +1524,107 @@ NB_MODULE(qann, m) {
         .def_prop_ro("sparse", [](vecengine::HybridIndex& self) -> vecengine::SparseIndex& { return self.sparse(); },
                      nb::rv_policy::reference_internal, "The wrapped sparse index, e.g. to change pruning")
         .def("dim", &vecengine::HybridIndex::dim, "Dense vector dimension");
+
+    // Holds the token index by reference; keep_alive ties its lifetime to the
+    // MultiVectorIndex's, as for RefineIndex's base.
+    nb::class_<vecengine::MultiVectorIndex, vecengine::IndexBase>(
+        m, "MultiVectorIndex",
+        "Multi-vector (late interaction, ColBERT-style) retrieval: each document is a set of token vectors, scored "
+        "against a query's token vectors with MaxSim")
+        .def("__init__",
+             [](vecengine::MultiVectorIndex* self, vecengine::DenseIndex& tokens, std::size_t token_k, std::size_t k_factor,
+                bool custom_ids) {
+                 // the constructor checks the token index is empty; lock it so a concurrent add can't race that check
+                 nb::gil_scoped_release release;
+                 std::vector<std::unique_lock<std::shared_mutex>> locks;
+                 lock_into(locks, tokens);
+                 new (self) vecengine::MultiVectorIndex(tokens, token_k, k_factor, custom_ids);
+             },
+             nb::arg("tokens"), nb::kw_only(), nb::arg("token_k") = 128, nb::arg("k_factor") = 10,
+             nb::arg("custom_ids") = false, nb::keep_alive<1, 2>(),
+             "Wrap an empty token index (metric InnerProduct or Cosine; trained, if it needs training, on sample token "
+             "vectors; not a RefineIndex) that holds every document's token vectors. Each query token fetches its "
+             "token_k nearest tokens, their documents get an estimated MaxSim, and the k * k_factor best estimates "
+             "are scored exactly. Add, remove and compact through the MultiVectorIndex; tune the token index "
+             "through .tokens")
+        .def("add",
+             [](vecengine::MultiVectorIndex& self, const std::vector<FloatMatrix>& docs, std::optional<IdsArg> ids,
+                std::optional<nb::dict> metadata) {
+                 const TokenSets sets = as_token_sets(docs, self.dim(), "document");
+                 const std::size_t n = docs.size();
+                 std::optional<IdVector> id_array;
+                 if (ids) {
+                     id_array = as_ids(*ids);
+                     if (id_array->shape(0) != n) throw std::invalid_argument("ids must have one entry per document");
+                 }
+                 const vecengine::Metadata md = metadata ? as_metadata(*metadata, n, "document") : vecengine::Metadata{};
+                 uint64_t seq = 0;
+                 std::vector<int64_t> added = write_locked(self, [&] {
+                     vecengine::Journal* j = journal_for_write(self);
+                     std::vector<int64_t> out = self.add_batch(sets.vecs, sets.counts, id_array ? id_array->data() : nullptr, md);
+                     if (j) seq = j->log_add_multi(sets.vecs, sets.counts, out, md);
+                     return out;
+                 });
+                 finish_logged(self, seq);
+                 const std::size_t count = added.size();
+                 return to_numpy(std::move(added), {count});
+             },
+             nb::arg("docs"), nb::arg("ids").none() = nb::none(), nb::kw_only(), nb::arg("metadata").none() = nb::none(),
+             "Add documents: docs is a list with one (n_tokens, dim) array per document, n_tokens >= 1. ids and "
+             "metadata (per document) as in DenseIndex.add; a bad document, id or metadata value adds nothing. "
+             "Returns the documents' ids")
+        .def("query",
+             [](const vecengine::MultiVectorIndex& self, FloatMatrix q, std::size_t k, std::optional<IdsArg> allowed,
+                std::optional<WhereArg> where) {
+                 const TokenSets sets = as_token_sets({q}, self.dim(), "query");
+                 const auto hits = multi_search(self, sets, k, std::move(allowed), std::move(where))[0];
+                 std::vector<int64_t> ids;
+                 std::vector<float> scores;
+                 for (const auto& h : hits) ids.push_back(static_cast<int64_t>(h.index)), scores.push_back(-h.distance);
+                 const std::size_t n = ids.size();
+                 return std::make_pair(to_numpy(std::move(ids), {n}), to_numpy(std::move(scores), {n}));
+             },
+             nb::arg("q"), nb::arg("k"), nb::kw_only(), nb::arg("allowed").none() = nb::none(),
+             nb::arg("where").none() = nb::none(),
+             "The k best documents for one query, a (n_tokens, dim) array. Returns 1D (ids, scores), highest MaxSim "
+             "score first. allowed and where filter documents as in DenseIndex.query")
+        .def("batch_query",
+             [](const vecengine::MultiVectorIndex& self, const std::vector<FloatMatrix>& queries, std::size_t k,
+                std::optional<IdsArg> allowed, std::optional<WhereArg> where) {
+                 const TokenSets sets = as_token_sets(queries, self.dim(), "query");
+                 const auto hits = multi_search(self, sets, k, std::move(allowed), std::move(where));
+                 const std::size_t nq = queries.size();
+                 std::vector<int64_t> ids(nq * k, -1);
+                 std::vector<float> scores(nq * k, -std::numeric_limits<float>::infinity());
+                 for (std::size_t i = 0; i < nq; ++i)
+                     for (std::size_t j = 0; j < hits[i].size(); ++j) {
+                         ids[i * k + j] = static_cast<int64_t>(hits[i][j].index);
+                         scores[i * k + j] = -hits[i][j].distance;
+                     }
+                 return std::make_pair(to_numpy(std::move(ids), {nq, k}), to_numpy(std::move(scores), {nq, k}));
+             },
+             nb::arg("queries"), nb::arg("k"), nb::kw_only(), nb::arg("allowed").none() = nb::none(),
+             nb::arg("where").none() = nb::none(),
+             "The k best documents for each query in a list of (n_tokens, dim) arrays, all query tokens searched in "
+             "one batch. Returns (ids, scores) of shape (len(queries), k), highest MaxSim first, padded with -1 / -inf")
+        .def_prop_rw("token_k",
+                     [](const vecengine::MultiVectorIndex& self) { return read_locked(self, [&] { return self.token_k(); }); },
+                     [](vecengine::MultiVectorIndex& self, std::size_t v) { write_locked(self, [&] { self.set_token_k(v); }); },
+                     "Tokens each query token fetches from the token index (>= 1, saved with the index)")
+        .def_prop_rw("k_factor",
+                     [](const vecengine::MultiVectorIndex& self) { return read_locked(self, [&] { return self.k_factor(); }); },
+                     [](vecengine::MultiVectorIndex& self, std::size_t v) { write_locked(self, [&] { self.set_k_factor(v); }); },
+                     "Documents scored exactly per result: k * k_factor (>= 1, saved with the index)")
+        .def_prop_ro("tokens", [](vecengine::MultiVectorIndex& self) -> vecengine::DenseIndex& { return self.tokens(); },
+                     nb::rv_policy::reference_internal, "The wrapped token index, e.g. to tune nprobe or ef_search")
+        .def_prop_ro("num_tokens",
+                     [](const vecengine::MultiVectorIndex& self) { return read_locked(self, [&] { return self.num_tokens(); }); },
+                     "Token vectors of the live documents")
+        .def_prop_ro("stores_tokens", &vecengine::MultiVectorIndex::stores_tokens,
+                     "Whether token vectors for exact scoring are kept here (the token index holds only codes)")
+        .def_prop_ro("mapped", &vecengine::MultiVectorIndex::mapped,
+                     "Whether the token vectors kept here are mapped from the loaded file (qann.load(..., mmap=True))")
+        .def("dim", &vecengine::MultiVectorIndex::dim, "Token vector dimension");
 
     nb::enum_<vecengine::IndexType>(m, "IndexType")
         .value("Flat", vecengine::IndexType::Flat)

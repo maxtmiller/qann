@@ -40,6 +40,7 @@ qann/
 │   ├── sparse_approx_index.hpp     # SparseApproxIndex: approximate search over sparse vectors
 │   ├── fusion.hpp                  # fuse: reciprocal rank or linear fusion of ranked results (hybrid search)
 │   ├── hybrid_index.hpp            # HybridIndex: a dense and a sparse index over the same documents, fused
+│   ├── multi_vector_index.hpp      # MultiVectorIndex: token vector sets per document, MaxSim search (issue #61)
 │   └── index_factory.hpp           # make_index() + IndexOptions, save_index() / load_index()
 ├── src/
 │   ├── distance.cpp                # scalar / AVX2 / NEON kernels
@@ -63,6 +64,7 @@ qann/
 │   ├── sparse_approx_index.cpp
 │   ├── fusion.cpp
 │   ├── hybrid_index.cpp
+│   ├── multi_vector_index.cpp
 │   ├── vector_store.cpp
 │   ├── journal.cpp                 # log records, CRC-32C, group-commit fsync, checkpoints, replay
 │   └── index_factory.cpp
@@ -83,6 +85,7 @@ qann/
 │   ├── test_sparse.cpp / .py       # InvertedIndex and SparseApproxIndex against brute-force dot products, input forms, ids, filters, compaction, save/load, corrupt files
 │   ├── test_fusion.cpp / .py       # RRF and linear scores, weights, ties, padding, batches; qann.fuse input forms and a dense + sparse hybrid
 │   ├── test_mmap.cpp               # mapped RefineIndex, IVF float / SQ lists and sparse posting lists vs read in: queries, adds, removes, compaction, saving over the mapped file, row alignment
+│   ├── test_multi_vector.cpp / .py # MultiVectorIndex vs brute-force MaxSim on every token index kind, filters, all-or-nothing adds, remove / compact / save / mmap, corrupt files, persist, concurrency
 │   ├── test_hybrid.cpp / .py       # HybridIndex vs standalone indexes fused by hand, filters, all-or-nothing adds, remove / compact / save for every part kind, corrupt files, concurrency, a macOS-saved file
 │   ├── load_dense.hpp              # test helpers: load_index() / make_index() checked to give a DenseIndex
 │   └── data/                       # index files saved by 0.1.0a4 (v1), 0.1.0a6 (v2), 0.1.0a7 (v3), 0.1.0a10 (v4), 0.1.0a11 (v5), macOS-made SQ8 / SQ4 files (v6), IVF SQ (v7), rotated IVF (v8), inner product, metadata and sparse files (v9) + their results
@@ -99,6 +102,7 @@ qann/
 │   ├── sparse_bm25.py              # InvertedIndex BM25 on BEIR: QPS and nDCG@10, pruning off and on (issue #59)
 │   ├── sparse_bigann.py            # InvertedIndex and SparseApproxIndex on the big-ann sparse track (SPLADE, issue #59)
 │   ├── hybrid_beir.py              # BM25, dense and HybridIndex nDCG@10 / recall@100 on BEIR (fastembed embeddings, issue #60)
+│   ├── multi_vector_beir.py        # MultiVectorIndex on BEIR with ColBERT token vectors: recall vs exact MaxSim, nDCG@10, latency, size (issue #61)
 │   ├── rag_matrix.py               # RAG matrix: index x compression x filters x hybrid, quality / latency / memory / build (issue #143)
 │   ├── fastscan_recall.py          # recall of 4-bit codes and uint8 tables on SIFT1M (fast-scan study)
 │   ├── fastscan_bench.cpp          # NEON fast-scan kernel vs the scalar ADC scan (ARM only)
@@ -464,11 +468,27 @@ An `IndexBase` that owns a dense and a sparse representation of every document, 
 - **`remove`** deletes the same slots in both parts; **`compact`** runs its id map's `compact(true)` and both parts' `compact_as_base()`, which compute the same remap from the same deleted set.
 - **File:** kind `Hybrid` = 7 (no version bump). Body: method (`uint8`), the two weights and `rrf_k` (`float32`), `depth_factor` and the slot count (`uint64`), then the dense part's and the sparse part's own headers and bodies, the id map and the metadata. On load the settings are validated, the dense part must be Flat, IVF, HNSW or Refine and the sparse part Inverted or SparseApprox (so files can't nest hybrids), both must be at the same format version, have ids equal to their slots and exactly the saved slot count.
 
+### `multi_vector_index.hpp`: `MultiVectorIndex` (issue #61)
+
+An `IndexBase` for late-interaction retrieval: each document is a set of token vectors, scored against a query's token vectors with MaxSim (Khattab and Zaharia, ColBERT). It wraps one `DenseIndex`, the token index, the way `HybridIndex` wraps its parts (empty, auto ids, not wrapped or persisted), which must use `InnerProduct` or `Cosine` and must not be a `RefineIndex` (the MaxSim step already re-scores exactly). User ids and metadata are per document and live here; the token index sees only token slots. A document's tokens take consecutive token slots, so `first_token_` (`slots() + 1` offsets, 4 bytes per document) is the whole document to token map: `doc_of(token)` is a binary search over it.
+
+- **Queries** run in three steps, a token-retrieval scheme in the style of XTR (Lee et al.) and PLAID (Santhanam et al.):
+  1. every query token of the batch goes to the token index's `query_batch_impl` in one call (so IVF's batched coarse search applies), each for `token_k` tokens;
+  2. per query, every document owning a fetched token gets an estimated MaxSim from the fetched similarities alone; a query token that fetched none of the document's tokens counts its lowest fetched similarity instead, an upper bound on what it would have found (XTR's missing similarity imputation);
+  3. the `k * k_factor` best estimates (`nth_element`) are scored with exact MaxSim, a token row at a time against every query token so each row is read once, and the best k kept with `TopK`.
+  Cosine queries are normalized once here and the token index's `*_impl` distances converted back (`1 - d / 2`). Results are `Neighbor`s with `distance = -MaxSim`, as `InnerProduct` reports `-(a . b)`.
+- **Filters** are per document. With at most `k * k_factor` allowed documents every one is scored exactly, without the token index (step 3 would score that many anyway). Otherwise the document filter becomes a token `SlotFilter` (each allowed document's token range) for step 1.
+- **Token vectors for step 3** come from the token index's `stored_vector()` when it `stores_vectors()` (Flat, HNSW without SQ, IVF without PQ or SQ), so floats aren't kept twice; otherwise a `VectorStore` here holds them, mapped from the file on an mmap load. `enable_pq` / `enable_sq` refuse once the token index has vectors, so which of the two holds them is fixed by the first add.
+- **Adds are all or nothing:** counts (each >= 1, summing to the rows), the 2^32 - 1 token slot limit, ids and metadata are checked and Cosine rows normalized before the token index's `add_batch_impl`, which can still refuse (untrained IVF) before changing anything.
+- **`remove`** deletes the documents' token slots in the token index; **`compact`** compacts the id map, derives the token remap from the document remap (a removed document's tokens are exactly the token index's deleted slots, in order), calls the token index's `compact_as_base()`, compacts the `VectorStore` with that remap and rebuilds `first_token_`.
+- **File:** kind `MultiVector` = 9 (no version bump). Body: `token_k`, `k_factor` and the document count (`uint64`), the token index's own header and body, `first_token_` (`write_vec` of u32), a flag (u8) for whether the token vectors follow, then if set the `VectorStore` (as a Refine's rows, so mappable), the id map and the metadata. On load the settings must be nonzero, the token index Flat, IVF or HNSW at the same version with ids equal to its slots and a metric other than L2, `first_token_` must start at 0, strictly increase and end at the token index's slot count, and the flag must match whether the token index stores vectors.
+- **Persist:** log record `AddMulti` (9) holds the token rows, the per-document counts, the assigned ids and the metadata.
+
 ### `index_factory.hpp`: `make_index`
 
 `make_index(IndexType, dim, IndexOptions)` returns `unique_ptr<IndexBase>`: a dense index of `dim` floats, an `InvertedIndex` for `IndexType::Inverted` (`pruning`) or a `SparseApproxIndex` for `IndexType::SparseApprox` (`query_terms`, `list_depth`, `k_factor`); `dim` is unused for the sparse types. `IndexOptions` holds `capacity` (Flat), `nlist`, `nprobe`, `pq_subspaces` (0 = PQ off) and `pq_centroids` (IVF), `hnsw_m`, `ef_construction`, `ef_search` and `ivf_sq_bits` (IVF) and `hnsw_sq_bits` (HNSW) (0 for floats, 8 or 4 calls `enable_sq()`), and `custom_ids` (all). Type-specific calls like `train()` require the concrete `IVFIndex` or `HNSWIndex`.
 
-`load_index(std::istream&)` reads a file header and dispatches to `FlatIndex::load_body`, `IVFIndex::load_body`, `HNSWIndex::load_body`, `RefineIndex::load_body`, `InvertedIndex::load_body` or `SparseApproxIndex::load_body`. It returns `unique_ptr<IndexBase>`; C++ callers `dynamic_cast` to `DenseIndex` for a dense index (the tests use `load_dense` and `make_dense` in `tests/load_dense.hpp`). The path overloads wrap it for files:
+`load_index(std::istream&)` reads a file header and dispatches to the `load_body` of the kind in it (`FlatIndex`, `IVFIndex`, `HNSWIndex`, `RefineIndex`, `InvertedIndex`, `SparseApproxIndex`, `HybridIndex` or `MultiVectorIndex`). It returns `unique_ptr<IndexBase>`; C++ callers `dynamic_cast` to `DenseIndex` for a dense index (the tests use `load_dense` and `make_dense` in `tests/load_dense.hpp`). The path overloads wrap it for files:
 
 - `save_index(index, path)` writes to `path + ".tmp"`, checks the stream after `close()` (write errors don't throw on their own), then renames into place; on any failure it removes the `.tmp` file and rethrows.
 - `load_index(path)` opens in binary mode, rethrows `invalid_argument` from constructors and setters (bad `nlist`, `nprobe`, ...) as `runtime_error("corrupt file: ...")` so every bad file reports the same way, and rejects trailing bytes after the index.
@@ -575,6 +595,25 @@ The README keeps to what each feature does and how to call it. This section hold
 - **RRF trusts a weak retriever's ranks as much as a strong one's.** Where BM25 is much weaker (FiQA), RRF fell below dense alone, by up to 0.035. It is safest when both sides are about equally good.
 - **Tuning on the test queries is optimistic,** and the best weights differ by dataset. A stronger dense model leaves less for BM25 to add. On SciFact MiniLM, (0.5, 1) ties (1, 1); `tune_weights` keeps the earlier pair in its grid.
 - **Held out, tuning still pays where the sides differ in strength.** Tuned on the even-numbered queries and scored on the odd ones, nDCG@10 went from 0.361 to 0.378 (FiQA, MiniLM) and 0.368 to 0.391 (FiQA, bge-small), both at (1, 0.5). On SciFact it picked (0.75, 1) and (1, 1) and changed nothing beyond noise (0.709 to 0.707, 0.728 both).
+
+### Multi-vector search
+
+`benchmarks/multi_vector_beir.py` (issue #61) encodes BEIR SciFact with ColBERTv2 through fastembed (5,183 documents, 1,482,423 token vectors of 128 dimensions, 286 per document; 300 queries of 32-33 tokens) and searches it with a `MultiVectorIndex`. Exact MaxSim over the whole corpus gives nDCG@10 0.706 (NumPy brute force, 42 ms per query on all M3 cores). Recall@10 is against that exact ranking; latency is the median single query on one thread:
+
+| Token index | `token_k` | `k_factor` | Recall@10 | nDCG@10 | ms / query |
+| --- | --- | --- | --- | --- | --- |
+| IVF fast-scan (nlist 4,870, nprobe 16, m 64) | 32 | 10 | 0.759 | 0.693 | 8.9 |
+| | 128 | 4 | 0.711 | 0.695 | 5.0 |
+| | 128 | 10 (default) | 0.848 | 0.705 | 8.7 |
+| | 512 | 4 | 0.857 | 0.704 | 5.5 |
+| | 512 | 10 | 0.947 | 0.704 | 8.9 |
+| HNSW (M 16, ef_search 64) | 128 | 10 | 0.851 | 0.702 | 10.2 |
+| | 512 | 10 | 0.957 | 0.706 | 13.2 |
+
+- **Exact quality at a fraction of the cost.** From `token_k` 128 with `k_factor` 10 the ranking scores the same nDCG@10 as exact MaxSim, although its recall@10 against exact MaxSim is 0.85: the swapped documents count about as often as relevant as the ones they replace.
+- **Step 3 dominates.** Fetching more tokens per query token is cheap on fast-scan (4.5 to 5.5 ms from `token_k` 32 to 512 at `k_factor` 4), while each extra document scored exactly costs about 286 x 33 inner products of 128 floats. Hence the default `token_k` 128.
+- **Memory is the token vectors.** The file is 781 MB with fast-scan, of which 759 MB are the float token vectors kept for step 3, and 918 MB with HNSW (floats plus the graph). A compressed token store for step 3 is the next lever.
+- A `FlatIndex` token index searches every token for every query token, 600 to 800 ms per query here: only for small collections.
 
 ### Inner product
 
@@ -870,7 +909,7 @@ Ids: `add(data, ids=None)` is bound once on `DenseIndex`, `remove(ids)` and `com
 
 Save/load: `save(path)` is bound once on `IndexBase` and inherited by every index class; `qann.load(path)` binds the path overload of `load_index` and returns the concrete type. Paths go through nanobind's `std::filesystem::path` caster, so `str` and `pathlib.Path` both work. `RefineIndex.base` is a read-only property returned with `rv_policy::reference_internal`, which keeps the RefineIndex alive while Python holds its base (needed for a loaded RefineIndex, which owns its base).
 
-**GIL and locking.** Every `DenseIndex` carries a `std::shared_mutex` (`DenseIndex::mutex()`), unused by the C++ library itself. The bindings run index work through `read_locked` (shared: `query`, `batch_query`, `size`, `save`, getters) or `write_locked` (exclusive: `add`, `remove`, `compact`, `train`, `enable_pq`, setters, and `RefineIndex.__init__`, which checks its base is empty). Both release the GIL *before* taking the lock, so a thread waiting for a lock never holds the GIL the lock holder needs to finish; the work inside must not touch Python objects, so NumPy results are built after the lock and GIL are released and reacquired. `lock_chain` locks an index and then every index it wraps, depth first and always outermost first: a `RefineIndex`'s base, a `HybridIndex`'s dense part (and its base, if it's a `RefineIndex`) then its sparse part. Wrapped parts are also reachable from Python (e.g. `ivf.add()` while queries run through a `RefineIndex` over `ivf`, or `hybrid.dense.ef_search = 64`). Changing a wrapped part directly (`add`, `remove`, `compact`, metadata changes) raises `ValueError` through `refuse_if_wrapped`; tuning it is allowed. `load` only releases the GIL (`call_guard`), since the index it creates isn't shared yet. `PQCodebook` methods keep the GIL.
+**GIL and locking.** Every `DenseIndex` carries a `std::shared_mutex` (`DenseIndex::mutex()`), unused by the C++ library itself. The bindings run index work through `read_locked` (shared: `query`, `batch_query`, `size`, `save`, getters) or `write_locked` (exclusive: `add`, `remove`, `compact`, `train`, `enable_pq`, setters, and `RefineIndex.__init__`, which checks its base is empty). Both release the GIL *before* taking the lock, so a thread waiting for a lock never holds the GIL the lock holder needs to finish; the work inside must not touch Python objects, so NumPy results are built after the lock and GIL are released and reacquired. `lock_chain` locks an index and then every index it wraps, depth first and always outermost first: a `RefineIndex`'s base, a `HybridIndex`'s dense part (and its base, if it's a `RefineIndex`) then its sparse part, a `MultiVectorIndex`'s token index. Wrapped parts are also reachable from Python (e.g. `ivf.add()` while queries run through a `RefineIndex` over `ivf`, or `hybrid.dense.ef_search = 64`). Changing a wrapped part directly (`add`, `remove`, `compact`, metadata changes) raises `ValueError` through `refuse_if_wrapped`; tuning it is allowed. `load` only releases the GIL (`call_guard`), since the index it creates isn't shared yet. `PQCodebook` methods keep the GIL.
 
 **Type stubs.** `nanobind_add_stub` (CMake target `qann_stub`) imports the built module and writes `build/qann.pyi`, so stubs always match the bindings. Wheels install it as `qann-stubs/__init__.pyi`: type checkers read installed stubs only from packages (PEP 561), and `qann` itself is a single extension module. The shared `add`/`query`/`batch_query`/`size`/`dim` methods are bound once on `DenseIndex`, so the `DenseIndex` returned by `load` and `make_index` type-checks with them.
 
@@ -919,3 +958,6 @@ Methods qann implements, and the benchmarks it is measured with. Numbers match t
 9. E. Jääsaari, V. Hyvönen, M. Ceccarello, T. Roos, M. Aumüller. **VIBE: Vector Index Benchmark for Embeddings.** arXiv:2505.17810, 2025. [arxiv.org/abs/2505.17810](https://arxiv.org/abs/2505.17810). External benchmark suite with embedding and inner product datasets (`benchmarks/external`).
 10. G. V. Cormack, C. L. A. Clarke, S. Büttcher. **Reciprocal rank fusion outperforms Condorcet and individual rank learning methods.** SIGIR 2009, 758-759. [doi:10.1145/1571941.1572114](https://doi.org/10.1145/1571941.1572114). `FusionMethod::RRF`.
 11. S. Bruch, S. Gai, A. Ingber. **An Analysis of Fusion Functions for Hybrid Retrieval.** ACM Transactions on Information Systems 42(1), 2023. [doi:10.1145/3596512](https://doi.org/10.1145/3596512). Convex combination vs RRF: `FusionMethod::Linear`.
+12. O. Khattab, M. Zaharia. **ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT.** SIGIR 2020, 39-48. [doi:10.1145/3397271.3401075](https://doi.org/10.1145/3397271.3401075). MaxSim scoring (`MultiVectorIndex`).
+13. K. Santhanam, O. Khattab, C. Potts, M. Zaharia. **PLAID: An Efficient Engine for Late Interaction Retrieval.** CIKM 2022, 1747-1756. [doi:10.1145/3511808.3557325](https://doi.org/10.1145/3511808.3557325). Candidate generation from token retrieval, then exact MaxSim on a shortlist.
+14. J. Lee, Z. Dai, S. M. K. Duddu, T. Lei, I. Naim, M.-W. Chang, V. Y. Zhao. **Rethinking the Role of Token Retrieval in Multi-Vector Retrieval.** NeurIPS 2023. [arxiv.org/abs/2304.01982](https://arxiv.org/abs/2304.01982). Missing similarity imputation for documents a query token didn't retrieve (`MultiVectorIndex` step 2).

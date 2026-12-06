@@ -6,6 +6,7 @@
 #include "vecengine/inverted_index.hpp"
 #include "vecengine/sparse_approx_index.hpp"
 #include "vecengine/hybrid_index.hpp"
+#include "vecengine/multi_vector_index.hpp"
 #include "serialize.hpp"
 
 #include <fstream>
@@ -55,6 +56,7 @@ std::unique_ptr<IndexBase> load_index(std::istream& in, const detail::LoadContex
         case detail::IndexKind::Inverted: return InvertedIndex::load_body(in, header.version, ctx);
         case detail::IndexKind::SparseApprox: return SparseApproxIndex::load_body(in, header.version, ctx);
         case detail::IndexKind::Hybrid: return HybridIndex::load_body(in, header.version, ctx);
+        case detail::IndexKind::MultiVector: return MultiVectorIndex::load_body(in, header.version, ctx);
         case detail::IndexKind::PQCodebook:
             throw std::runtime_error("this file holds a PQCodebook, not an index; load it with load_codebook "
                                      "(qann.PQCodebook.load)");
