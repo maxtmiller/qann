@@ -103,6 +103,7 @@ qann/
 │   ├── sparse_bigann.py            # InvertedIndex and SparseApproxIndex on the big-ann sparse track (SPLADE, issue #59)
 │   ├── hybrid_beir.py              # BM25, dense and HybridIndex nDCG@10 / recall@100 on BEIR (fastembed embeddings, issue #60)
 │   ├── multi_vector_beir.py        # MultiVectorIndex on BEIR with ColBERT token vectors: recall vs exact MaxSim, nDCG@10, latency, size (issue #61)
+│   ├── multi_vector_vibe.py        # MultiVectorIndex on VIBE's cqadupstack ColBERT token sets (48.8M tokens): exact MaxSim ground truth, recall, latency (issue #61)
 │   ├── rag_matrix.py               # RAG matrix: index x compression x filters x hybrid, quality / latency / memory / build (issue #143)
 │   ├── fastscan_recall.py          # recall of 4-bit codes and uint8 tables on SIFT1M (fast-scan study)
 │   ├── fastscan_bench.cpp          # NEON fast-scan kernel vs the scalar ADC scan (ARM only)
@@ -615,6 +616,27 @@ The README keeps to what each feature does and how to call it. This section hold
 - **On x86 with OpenBLAS** (4-core VM1, synthetic ColBERT-shaped data: 5,000 documents of 200-371 unit 128-d tokens, 32-token queries, the same fast-scan settings), single queries at `k_factor` 10 went from 12.7-13.6 to 6.5-6.9 ms. Batches first ran 25% slower (214 to 160 QPS) because OpenBLAS started 4 threads inside each of the 4 workers' sgemm calls; with `OPENBLAS_NUM_THREADS=1` they ran 46% faster (312 QPS). OpenBLAS can't be told to stay single-threaded for one call, so batches now keep the float kernel when it is multi-threaded (189-212 QPS, level with before within the run-to-run spread).
 - **Memory is the token vectors.** The file is 781 MiB with fast-scan, of which 724 MiB are the float token vectors kept for step 3, and 918 MiB with HNSW (floats plus the graph).
 - **SQ codes for step 3 cost nothing at 8 bits.** With `enable_sq(8)` (trained on 200,000 sampled tokens) the same fast-scan index is 238 MiB (181 MiB of codes), and recall@10 and nDCG@10 match floats within 0.0014 at every setting above (0.847 / 0.705 at the defaults), at the same latency (3.2 ms at the defaults with sgemm, 8.3 vs 8.1 before it). 4 bits give 148 MiB, nDCG@10 still 0.704-0.705, but recall@10 0.007-0.036 lower and, measured before sgemm, 15-18% slower: decoding 4-bit codes costs more than the memory it saves. A document's codes are decoded once into a block for its sgemm.
+**FiQA** (57,638 forum answers, 8,157,888 tokens, 142 per document; 648 queries; VM2, 8-core Zen 4, OpenBLAS) is harder. Exact MaxSim scores nDCG@10 0.365 (published ColBERTv2: about 0.356), in 409 ms per query by brute force. IVF fast-scan with the SQ8 token store (1,295 MiB; 4,283 MiB with floats, same recall), recall@10 / nDCG@10 / single-query ms:
+
+| `token_k` | `k_factor` 10 | `k_factor` 25 | `k_factor` 50 |
+| --- | --- | --- | --- |
+| 128 | 0.684 / 0.331 / 8.5 | 0.816 / 0.352 / 12.1 | 0.883 / 0.355 / 18.0 |
+| 512 | 0.747 / 0.342 / 11.0 | 0.868 / 0.354 / 15.2 | 0.927 / 0.359 / 22.0 |
+| 2048 | 0.885 / 0.356 / 19.8 | 0.947 / 0.360 / 24.3 | 0.974 / 0.364 / 31.6 |
+
+- **The defaults lose 0.034 nDCG@10 here,** where they lost nothing on SciFact. At `token_k` 128, `k_factor` 10 to 50 lifts recall@10 from 0.68 to 0.88: the documents are among the candidates but step 2's estimates rank them too low to be re-scored. A better estimate is the lever, not fetching more tokens.
+
+**VIBE `cqadupstack-colbert-128-chamfer`** (`benchmarks/multi_vector_vibe.py`): the ColBERT token sets VIBE reduces to single vectors for `cqadupstack-muvera-5120-ip` and `-lemur-2048-ip`. 457,149 documents, 48,812,876 tokens (107 per document), 1,000 queries of 32 tokens. The file has no neighbors; the script computes exact MaxSim top 100 (3.9 hours on VM2, about 14 s per query). IVF fast-scan with nlist 16,384 and the SQ8 token store: 7,699 MiB, trained in 84 s, added in 884 s. Recall@10 / single-query ms / batch QPS:
+
+| `token_k`, `k_factor` | nprobe 16 | nprobe 32 |
+| --- | --- | --- |
+| 128, 4 | 0.750 / 11.1 / 152 | 0.756 / 14.9 / 137 |
+| 128, 10 (defaults) | 0.831 / 12.4 / 108 | 0.836 / 16.1 / 100 |
+| 512, 4 | 0.809 / 14.3 / 143 | 0.815 / 18.4 / 129 |
+| 512, 10 | 0.890 / 15.5 / 87 | 0.896 / 19.5 / 82 |
+
+- nprobe adds little; `k_factor` adds most, as on FiQA. VIBE scores its MUVERA and LEMUR reductions against their own inner-product neighbors, not against exact MaxSim, so their published recall isn't comparable with these.
+
 - A `FlatIndex` token index searches every token for every query token, 600 to 800 ms per query here: only for small collections.
 
 ### Inner product
