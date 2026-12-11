@@ -475,7 +475,7 @@ An `IndexBase` for late-interaction retrieval: each document is a set of token v
 
 - **Queries** run in three steps, a token-retrieval scheme in the style of XTR (Lee et al.) and PLAID (Santhanam et al.):
   1. every query token of the batch goes to the token index's `query_batch_impl` in one call (so IVF's batched coarse search applies), each for `token_k` tokens;
-  2. per query, every document owning a fetched token gets an estimated MaxSim from the fetched similarities alone; a query token that fetched none of the document's tokens counts its lowest fetched similarity instead, an upper bound on what it would have found (XTR's missing similarity imputation);
+  2. per query, every document owning a fetched token gets an estimated MaxSim. With an `IVFIndex` token index it is PLAID's centroid interaction: each token stands in for its coarse centroid, so the estimate is each query token's best centroid similarity among the document's tokens, summed. `IVFIndex::add_batch_impl` hands back each token's list (`token_list_`, u16 per token, so no second assignment), and the query tokens' similarities to every centroid are one `cblas_sgemm` per block of 16 queries, on the calling thread (rotated first when the IVF rotates), so scoring a candidate reads one centroid row per token. Other token indexes estimate from the fetched similarities alone; a query token that fetched none of the document's tokens counts its lowest fetched similarity instead (XTR's missing similarity imputation). Counting 0 instead raised recall on both BEIR sets but lowered SciFact's nDCG@10 (0.705 to 0.695 at `k_factor` 4), so the imputation stays;
   3. the `k * k_factor` best estimates (`nth_element`) are scored with exact MaxSim, and the best k kept with `TopK`. With BLAS each document is one `cblas_sgemm` of the query tokens against its token rows (used in place when consecutive in memory, else decoded or copied into a thread-local block), then a max per query token; otherwise a token row at a time against every query token with the float kernel. A batch of several queries scores in `parallel_for` workers, and there a multi-threaded OpenBLAS (`openblas_get_num_threads() > 1`) would start its own threads inside every worker's call, so batches use the float kernel with it; single queries, Accelerate and single-threaded BLAS use sgemm. With such an OpenBLAS, `query()` and `batch_query()` scores can then differ in rounding (the two sum in different orders).
   Cosine queries are normalized once here and the token index's `*_impl` distances converted back (`1 - d / 2`). Results are `Neighbor`s with `distance = -MaxSim`, as `InnerProduct` reports `-(a . b)`.
 - **Filters** are per document. With at most `k * k_factor` allowed documents every one is scored exactly, without the token index (step 3 would score that many anyway). Otherwise the document filter becomes a token `SlotFilter` (each allowed document's token range) for step 1.
@@ -483,7 +483,7 @@ An `IndexBase` for late-interaction retrieval: each document is a set of token v
 - **SQ token store:** `enable_sq(bits)` then `train(sample)` (as on `HNSWIndex`; Cosine samples are normalized first) keeps step 3's tokens as `detail::SQ` codes in `codes_` instead: 4 or 8 bits per dimension, read into RAM even on an mmap load. It is refused while the token index stores floats (nothing would be saved). `maxsim` decodes each token row once into a thread-local buffer and scores it against every query token with the float kernel; `compact` moves code rows down with the token remap.
 - **Adds are all or nothing:** counts (each >= 1, summing to the rows), the 2^32 - 1 token slot limit, ids and metadata are checked and Cosine rows normalized before the token index's `add_batch_impl`, which can still refuse (untrained IVF) before changing anything.
 - **`remove`** deletes the documents' token slots in the token index; **`compact`** compacts the id map, derives the token remap from the document remap (a removed document's tokens are exactly the token index's deleted slots, in order), calls the token index's `compact_as_base()`, compacts the `VectorStore` with that remap and rebuilds `first_token_`.
-- **File:** kind `MultiVector` = 9 (no version bump). Body: `token_k`, `k_factor` and the document count (`uint64`), the token index's own header and body, `first_token_` (`write_vec` of u32), a storage byte (0: the token index holds step 3's vectors, 1: a `VectorStore` follows, as a Refine's rows so it is mappable, 2: SQ bits (u8), `vmin` and `step` (`dim` floats each, or empty with no tokens) and the codes follow), the id map and the metadata. On load the settings must be nonzero, the token index Flat, IVF or HNSW at the same version with ids equal to its slots and a metric other than L2, `first_token_` must start at 0, strictly increase and end at the token index's slot count, the storage byte must be 0 exactly when the token index stores vectors, and SQ bits must be 4 or 8 with exactly one code row per token slot.
+- **File:** kind `MultiVector` = 9 (no version bump). Body: `token_k`, `k_factor` and the document count (`uint64`), the token index's own header and body, `first_token_` (`write_vec` of u32), `token_list_` (`write_vec` of u16; empty unless the token index is IVF), a storage byte (0: the token index holds step 3's vectors, 1: a `VectorStore` follows, as a Refine's rows so it is mappable, 2: SQ bits (u8), `vmin` and `step` (`dim` floats each, or empty with no tokens) and the codes follow), the id map and the metadata. On load the settings must be nonzero, the token index Flat, IVF or HNSW at the same version with ids equal to its slots and a metric other than L2, `first_token_` must start at 0, strictly increase and end at the token index's slot count, `token_list_` must hold one list below `nlist` per token slot for an IVF token index and be empty otherwise, the storage byte must be 0 exactly when the token index stores vectors, and SQ bits must be 4 or 8 with exactly one code row per token slot.
 - **Persist:** log record `AddMulti` (9) holds the token rows, the per-document counts, the assigned ids and the metadata.
 
 ### `index_factory.hpp`: `make_index`
@@ -604,19 +604,27 @@ The README keeps to what each feature does and how to call it. This section hold
 
 | Token index | `token_k` | `k_factor` | Recall@10 | nDCG@10 | ms / query |
 | --- | --- | --- | --- | --- | --- |
-| IVF fast-scan (nlist 4,870, nprobe 16, m 64) | 128 | 4 | 0.711 | 0.695 | 2.4 |
-| | 128 | 10 (default) | 0.848 | 0.705 | 3.2 |
-| | 512 | 4 | 0.857 | 0.704 | 3.2 |
-| | 512 | 10 | 0.947 | 0.704 | 4.1 |
-| HNSW (M 16, ef_search 64) | 128 | 10 | 0.848 | 0.706 | 3.4 |
-| | 512 | 10 | 0.957 | 0.706 | 8.2 |
+| IVF fast-scan (nlist 4,870, nprobe 16, m 64) + SQ8 store, centroid scoring | 128 | 4 | 0.895 | 0.696 | 3.5 |
+| | 128 | 10 (default) | 0.961 | 0.701 | 4.3 |
+| | 512 | 4 | 0.872 | 0.689 | 6.2 |
+| | 512 | 10 | 0.948 | 0.701 | 7.1 |
+| HNSW (M 16, ef_search 64), imputed estimates | 128 | 10 | 0.850 | 0.703 | 3.3 |
+| | 512 | 10 | 0.952 | 0.706 | 7.9 |
 
-- **Exact quality at a fraction of the cost.** From `token_k` 128 with `k_factor` 10 the ranking scores the same nDCG@10 as exact MaxSim, although its recall@10 against exact MaxSim is 0.85: the swapped documents count about as often as relevant as the ones they replace.
-- **Exact scoring is one sgemm per document.** Scoring a token row at a time against every query token with the float kernel took 8.1 ms per query at the defaults, about 60 µs per document re-scored; one `cblas_sgemm` per document (Accelerate) takes it to 3.2 ms, with identical recall and nDCG, and batch throughput from 589 to 1,217 QPS. Steps 1 and 2 are now most of the time (2.4 ms at `k_factor` 4). Fetching more tokens is cheap on fast-scan, hence the default `token_k` 128.
+- **Close to exact quality at a fraction of the cost.** At the defaults the IVF index finds 96% of exact MaxSim's top 10 at 4.3 ms per query, against 42 ms for brute force on all cores; nDCG@10 is within 0.005 of exact.
+- **Centroid scoring made the defaults work.** With the imputed estimate the same IVF index found 0.847 of the top 10 at the defaults (0.711 at `k_factor` 4) in 3.2 ms; scoring candidates by their tokens' centroids costs about 1 ms more and lifts that to 0.961 (0.895). More fetched tokens bring more candidates that the centroid estimate has to tell apart, so `token_k` 512 with `k_factor` 4 is slightly worse than 128.
+- **Exact scoring is one sgemm per document.** Scoring a token row at a time against every query token with the float kernel took 8.1 ms per query at the defaults (imputed estimates), about 60 µs per document re-scored; one `cblas_sgemm` per document (Accelerate) took it to 3.2 ms, with identical recall and nDCG, and batch throughput from 589 to 1,217 QPS.
 - **On x86 with OpenBLAS** (4-core VM1, synthetic ColBERT-shaped data: 5,000 documents of 200-371 unit 128-d tokens, 32-token queries, the same fast-scan settings), single queries at `k_factor` 10 went from 12.7-13.6 to 6.5-6.9 ms. Batches first ran 25% slower (214 to 160 QPS) because OpenBLAS started 4 threads inside each of the 4 workers' sgemm calls; with `OPENBLAS_NUM_THREADS=1` they ran 46% faster (312 QPS). OpenBLAS can't be told to stay single-threaded for one call, so batches now keep the float kernel when it is multi-threaded (189-212 QPS, level with before within the run-to-run spread).
 - **Memory is the token vectors.** The file is 781 MiB with fast-scan, of which 724 MiB are the float token vectors kept for step 3, and 918 MiB with HNSW (floats plus the graph).
 - **SQ codes for step 3 cost nothing at 8 bits.** With `enable_sq(8)` (trained on 200,000 sampled tokens) the same fast-scan index is 238 MiB (181 MiB of codes), and recall@10 and nDCG@10 match floats within 0.0014 at every setting above (0.847 / 0.705 at the defaults), at the same latency (3.2 ms at the defaults with sgemm, 8.3 vs 8.1 before it). 4 bits give 148 MiB, nDCG@10 still 0.704-0.705, but recall@10 0.007-0.036 lower and, measured before sgemm, 15-18% slower: decoding 4-bit codes costs more than the memory it saves. A document's codes are decoded once into a block for its sgemm.
-**FiQA** (57,638 forum answers, 8,157,888 tokens, 142 per document; 648 queries; VM2, 8-core Zen 4, OpenBLAS) is harder. Exact MaxSim scores nDCG@10 0.365 (published ColBERTv2: about 0.356), in 409 ms per query by brute force. IVF fast-scan with the SQ8 token store (1,295 MiB; 4,283 MiB with floats, same recall), recall@10 / nDCG@10 / single-query ms:
+**FiQA** (57,638 forum answers, 8,157,888 tokens, 142 per document; 648 queries; VM2, 8-core Zen 4, OpenBLAS) is harder. Exact MaxSim scores nDCG@10 0.365 (published ColBERTv2: about 0.356), in 409 ms per query by brute force. IVF fast-scan with the SQ8 token store and centroid scoring (1,311 MiB; 4,283 MiB with floats, same recall), recall@10 / nDCG@10 / single-query ms:
+
+| `token_k` | `k_factor` 4 | `k_factor` 10 | `k_factor` 25 |
+| --- | --- | --- | --- |
+| 128 | 0.846 / 0.343 / 8.7 | 0.905 / 0.351 / 10.8 | 0.921 / 0.355 / 15.5 |
+| 512 | 0.822 / 0.340 / 12.9 | 0.930 / 0.354 / 15.4 | 0.970 / 0.359 / 21.1 |
+
+Before centroid scoring, with the imputed estimate (1,295 MiB):
 
 | `token_k` | `k_factor` 10 | `k_factor` 25 | `k_factor` 50 |
 | --- | --- | --- | --- |
@@ -624,7 +632,7 @@ The README keeps to what each feature does and how to call it. This section hold
 | 512 | 0.747 / 0.342 / 11.0 | 0.868 / 0.354 / 15.2 | 0.927 / 0.359 / 22.0 |
 | 2048 | 0.885 / 0.356 / 19.8 | 0.947 / 0.360 / 24.3 | 0.974 / 0.364 / 31.6 |
 
-- **The defaults lose 0.034 nDCG@10 here,** where they lost nothing on SciFact. At `token_k` 128, `k_factor` 10 to 50 lifts recall@10 from 0.68 to 0.88: the documents are among the candidates but step 2's estimates rank them too low to be re-scored. A better estimate is the lever, not fetching more tokens.
+- **The imputed estimate lost 0.034 nDCG@10 at the defaults,** where it lost nothing on SciFact. At `token_k` 128, `k_factor` 10 to 50 lifted recall@10 from 0.68 to 0.88: the documents were among the candidates, but the estimates ranked them too low to be re-scored. Centroid scoring ranks them well enough that the defaults reach 0.905 (0.351 nDCG@10) at 10.8 ms, and `k_factor` 4 reaches 0.846 at the 8.7 ms the imputed defaults took for 0.684. In a Python prototype on the same candidates, counting 0 for a missing query token instead of the lowest fetched similarity reached 0.729.
 
 **VIBE `cqadupstack-colbert-128-chamfer`** (`benchmarks/multi_vector_vibe.py`): the ColBERT token sets VIBE reduces to single vectors for `cqadupstack-muvera-5120-ip` and `-lemur-2048-ip`. 457,149 documents, 48,812,876 tokens (107 per document), 1,000 queries of 32 tokens. The file has no neighbors; the script computes exact MaxSim top 100 (3.9 hours on VM2, about 14 s per query). IVF fast-scan with nlist 16,384 and the SQ8 token store: 7,699 MiB, trained in 84 s, added in 884 s. Recall@10 / single-query ms / batch QPS:
 
@@ -635,7 +643,9 @@ The README keeps to what each feature does and how to call it. This section hold
 | 512, 4 | 0.809 / 14.3 / 143 | 0.815 / 18.4 / 129 |
 | 512, 10 | 0.890 / 15.5 / 87 | 0.896 / 19.5 / 82 |
 
-- nprobe adds little; `k_factor` adds most, as on FiQA. VIBE scores its MUVERA and LEMUR reductions against their own inner-product neighbors, not against exact MaxSim, so their published recall isn't comparable with these.
+With centroid scoring (7,792 MiB, nprobe 16), recall@10 / single-query ms / batch QPS: `token_k` 128 with `k_factor` 4: 0.831 / 12.5 / 114; 128, 10: 0.835 / 14.0 / 83; 512, 4: 0.933 / 17.5 / 101; 512, 10: 0.946 / 18.6 / 66.
+
+- nprobe adds little. With imputed estimates `k_factor` added most, as on FiQA; with centroid scoring `token_k` 128 stops near 0.83 whatever `k_factor` is, so at 457k documents the true top 10 aren't all among the candidates 128 tokens per query token bring. At `token_k` 512 centroid scoring reaches 0.93-0.95. Large collections want `token_k` 512; the default stays 128, which SciFact and FiQA suit. VIBE scores its MUVERA and LEMUR reductions against their own inner-product neighbors, not against exact MaxSim, so their published recall isn't comparable with these.
 
 - A `FlatIndex` token index searches every token for every query token, 600 to 800 ms per query here: only for small collections.
 
