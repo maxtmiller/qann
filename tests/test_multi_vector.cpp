@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "vecengine/flat_index.hpp"
 #include "vecengine/hnsw_index.hpp"
@@ -169,16 +170,16 @@ TEST_CASE("MultiVectorIndex with every token fetched is exact MaxSim", "[multi]"
 
 TEST_CASE("MultiVectorIndex finds the exact top k with approximate token indexes", "[multi]") {
     const Data d;
-    const auto want = brute_force(d, 10, false);
-    // IVF float, IVF fast-scan (floats stored here), HNSW, then IVF fast-scan with SQ8 and SQ4 stored here
-    const int kind = GENERATE(0, 1, 2, 3, 4);
+    // IVF float, IVF fast-scan (floats stored here), HNSW, IVF fast-scan with SQ8 and SQ4 stored here, then
+    // rotated IVF fast-scan (centroid scoring rotates the queries) and cosine IVF fast-scan
+    const int kind = GENERATE(0, 1, 2, 3, 4, 5, 6);
     const int sq_bits = kind == 3 ? 8 : kind == 4 ? 4 : 0;
     std::unique_ptr<DenseIndex> tokens;
     if (kind == 2) {
         tokens = std::make_unique<HNSWIndex>(kDim, 16, 100, false, 5, Metric::InnerProduct);
     } else {
-        auto ivf = std::make_unique<IVFIndex>(kDim, 100, 20, false, Metric::InnerProduct);
-        if (kind != 0) ivf->enable_pq(8, 16, true);
+        auto ivf = std::make_unique<IVFIndex>(kDim, 100, 20, false, kind == 6 ? Metric::Cosine : Metric::InnerProduct);
+        if (kind != 0) ivf->enable_pq(8, 16, true, kind == 5);
         ivf->train(d.docs.vecs, d.docs.vecs.size() / kDim, 10, 1);
         tokens = std::move(ivf);
     }
@@ -188,6 +189,8 @@ TEST_CASE("MultiVectorIndex finds the exact top k with approximate token indexes
         mv.train(d.docs.vecs, d.docs.vecs.size() / kDim);
     }
     mv.add_batch(d.docs.vecs, d.docs.counts);
+    const bool cosine = kind == 6;
+    const auto want = brute_force(d, 10, cosine);
     CHECK(mv.stores_tokens() == (kind != 0 && kind != 2));
     CHECK(mv.sq_bits() == sq_bits);
     auto got = mv.query_batch(d.queries.vecs, d.queries.counts, 10);
@@ -198,7 +201,7 @@ TEST_CASE("MultiVectorIndex finds the exact top k with approximate token indexes
     // results come from exact MaxSim (of decoded codes with SQ), so each returned score matches brute force
     // for that document (within the codes' rounding)
     const float tolerance = sq_bits == 8 ? 0.02f : sq_bits == 4 ? 0.2f : 1e-3f;
-    const auto all = brute_force(d, kDocs, false);
+    const auto all = brute_force(d, kDocs, cosine);
     for (size_t q = 0; q < got.size(); ++q)
         for (const Neighbor& n : got[q]) {
             const auto it = std::find_if(all[q].begin(), all[q].end(), [&](auto& p) { return p.first == int64_t(n.index); });
@@ -395,6 +398,33 @@ TEST_CASE("MultiVectorIndex remove, compact and save keep documents and tokens a
             for (const Neighbor& n : row) CHECK((n.index != size_t(new_ids[0]) && n.index != size_t(d.ids[1])));
     }
     std::filesystem::remove(path);
+}
+
+TEST_CASE("MultiVectorIndex load rejects a token list past nlist", "[multi][serialize]") {
+    const Data d;
+    IVFIndex ivf(kDim, 100, 20, false, Metric::InnerProduct);
+    ivf.train(d.docs.vecs, d.docs.vecs.size() / kDim, 10, 1);
+    MultiVectorIndex mv(ivf);
+    mv.add_batch(d.docs.vecs, d.docs.counts);
+    std::stringstream s;
+    mv.save(s);
+    std::string bytes = s.str();
+    // the token lists follow first_token_ (whose last u32 entry is the token count) as a u64 count and
+    // u16 entries; the file loads as saved, and fails once the last entry is set to 100 (= nlist)
+    const uint32_t n32 = static_cast<uint32_t>(d.docs.vecs.size() / kDim);
+    const uint64_t n64 = n32;
+    const std::string marker = std::string(reinterpret_cast<const char*>(&n32), 4) +
+                               std::string(reinterpret_cast<const char*>(&n64), 8);
+    const size_t at = bytes.find(marker);
+    REQUIRE(at != std::string::npos);
+    REQUIRE(bytes.find(marker, at + 1) == std::string::npos);
+    std::stringstream ok(bytes);
+    CHECK_NOTHROW(load_index(ok));
+    const size_t last = at + 12 + 2 * (size_t{n32} - 1);
+    bytes[last] = 100;
+    bytes[last + 1] = 0;
+    std::stringstream t(bytes);
+    CHECK_THROWS_WITH(load_index(t), Catch::Matchers::ContainsSubstring("token lists"));
 }
 
 TEST_CASE("MultiVectorIndex load rejects corrupt files", "[multi][serialize]") {
