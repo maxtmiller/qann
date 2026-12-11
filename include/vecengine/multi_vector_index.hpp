@@ -14,6 +14,8 @@
 
 namespace vecengine {
 
+class IVFIndex;
+
 using std::size_t;
 using std::span;
 using std::vector;
@@ -30,11 +32,14 @@ using std::vector;
 // returned by load_index() owns it instead. A query runs in three steps:
 //  1. each query token fetches its token_k() nearest tokens from the token
 //     index, all of a batch's query tokens in one query_batch call;
-//  2. each document those tokens belong to gets an estimated MaxSim from the
-//     fetched similarities alone; a query token that fetched none of the
-//     document's tokens counts its lowest fetched similarity instead, an upper
-//     bound on what it would have found (missing similarity imputation, XTR:
-//     Lee et al., NeurIPS 2023);
+//  2. each document those tokens belong to gets an estimated MaxSim. With an
+//     IVFIndex token index every token is approximated by its coarse
+//     centroid, so the estimate is each query token's best centroid
+//     similarity among the document's tokens, summed (PLAID's centroid
+//     interaction: Santhanam et al., CIKM 2022). Otherwise it comes from the
+//     fetched similarities alone, a query token that fetched none of the
+//     document's tokens counting its lowest fetched similarity (missing
+//     similarity imputation, XTR: Lee et al., NeurIPS 2023);
 //  3. the k * k_factor() documents with the best estimates are scored with
 //     exact MaxSim from their stored token vectors, and the best k returned.
 //
@@ -161,8 +166,14 @@ private:
     // Exact top k among the filter's documents; blas as in maxsim.
     vector<Neighbor> score_all(const float* q, size_t nq, size_t k, const detail::SlotFilter& filter, bool blas) const;
 
-    // Steps 2 and 3 for one query, from its query tokens' fetched hits; blas as in maxsim.
-    vector<Neighbor> rerank(const float* q, size_t nq, const vector<Neighbor>* hits, size_t k, bool blas) const;
+    // Steps 2 and 3 for one query, from its query tokens' fetched hits; blas as in maxsim. With
+    // csims (an IVF token index), query token i's similarity to centroid c is csims[c * stride + i].
+    vector<Neighbor> rerank(const float* q, size_t nq, const vector<Neighbor>* hits, size_t k, bool blas,
+                            const float* csims, size_t stride) const;
+
+    // out[c * ntok + j]: query token j's inner product with the IVF token index's coarse centroid c,
+    // for ntok prepared query tokens (rotated first when the IVF rotates).
+    void centroid_sims(const float* q, size_t ntok, float* out) const;
 
     // query_batch() for every overload; filter is nullptr for an unfiltered query.
     vector<vector<Neighbor>> search(span<const float> queries, span<const uint32_t> counts, size_t k,
@@ -173,9 +184,11 @@ private:
 
     std::unique_ptr<DenseIndex> owned_tokens_;  // set on file load; nullptr when wrapping a caller-owned index
     DenseIndex& tokens_;
+    IVFIndex* ivf_;                    // tokens_ when it is an IVFIndex, else nullptr
     size_t token_k_;
     size_t k_factor_;
     vector<uint32_t> first_token_{0};  // document slot d owns token slots [first_token_[d], first_token_[d + 1])
+    vector<uint16_t> token_list_;      // with ivf_, each token slot's coarse list (nlist <= 65535); else empty
     // token rows as floats when !tokens_.stores_vectors() and SQ is off, else empty; enable_pq /
     // enable_sq refuse once the token index has vectors, so where rows live never changes after the first add
     detail::VectorStore store_;
