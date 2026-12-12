@@ -109,6 +109,10 @@ void IVFIndex::enable_sq(int bits) {
 }
 
 void IVFIndex::add_batch_impl(span<const float> vecs, size_t n, const int64_t* ids) {
+    add_batch_impl(vecs, n, ids, nullptr);
+}
+
+void IVFIndex::add_batch_impl(span<const float> vecs, size_t n, const int64_t* ids, uint32_t* lists) {
     assert(vecs.size() == n * dim());
     if (!trained_) throw std::logic_error("train() has not be run yet");
     vector<float> rot;
@@ -127,6 +131,7 @@ void IVFIndex::add_batch_impl(span<const float> vecs, size_t n, const int64_t* i
 
     vector<uint32_t> assign(n);
     detail::assign_nearest(vecs.data(), n, dim_, coarse_centroids_.data(), nlist_, dim_, assign.data());
+    if (lists) std::copy(assign.begin(), assign.end(), lists);
 
     const bool use_pq = pq_enabled();
     const size_t code_bytes = use_pq ? pq_->num_subspaces() : 0;

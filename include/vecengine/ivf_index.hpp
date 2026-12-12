@@ -167,6 +167,11 @@ public:
 private:
     // DenseIndex implementations: vectors already prepared for the metric.
     void add_batch_impl(span<const float> vecs, size_t n, const int64_t* ids) override;
+
+    // add_batch_impl that also writes each vector's coarse list to lists (n entries) when it isn't
+    // nullptr. MultiVectorIndex keeps them to score documents against the coarse centroids.
+    void add_batch_impl(span<const float> vecs, size_t n, const int64_t* ids, uint32_t* lists);
+    friend class MultiVectorIndex;
     vector<Neighbor> query_impl(span<const float> vec, size_t k, const detail::SlotFilter* filter) const override;
     // Through slot_list_ / slot_pos_, which float lists always have.
     const float* stored_vector(uint32_t slot) const override {
