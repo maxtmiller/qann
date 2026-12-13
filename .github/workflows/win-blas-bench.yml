@@ -36,6 +36,6 @@ jobs:
           cmake --build blas -j 4 --target vecengine_py
       - name: Bench
         run: |
-          nproc
-          for b in noblas blas noblas blas; do echo "== $b"; PYTHONPATH=$b python .github/scripts/blas_bench.py; done
+          nproc; python -c "import numpy; numpy.show_config()" | grep -iA3 "blas"
+          for b in noblas blas; do echo "== $b"; PYTHONPATH=$b python .github/scripts/blas_bench.py; done
           echo "== blas OPENBLAS_NUM_THREADS=1"; OPENBLAS_NUM_THREADS=1 PYTHONPATH=blas python .github/scripts/blas_bench.py

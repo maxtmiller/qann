@@ -45,3 +45,10 @@ mv = qann.MultiVectorIndex(tokens, token_k=64, k_factor=10)
 mv.add(docs)
 print(f"multi-vector query (single): {best(lambda: [mv.query(qq, 10) for qq in queries[:50]]) / 50 * 1000:.2f} ms")
 print(f"multi-vector batch_query 200: {200 / best(lambda: mv.batch_query(queries, 10)):.0f} QPS")
+
+# coarse_batch's pieces in isolation: numpy's own OpenBLAS sgemm, and a fresh zeroed 16 MB buffer per block
+cent = rng.standard_normal((4096, 128)).astype(np.float32)
+blocks = [q[i:i + 1024] for i in range(0, 10_000, 1024)]
+print(f"numpy sgemm 10k x 4096 x 128 in 1024 blocks: {best(lambda: [b @ cent.T for b in blocks]) * 1000:.0f} ms")
+print(f"fresh zeroed 16 MB buffer x 10: {best(lambda: [np.zeros(1024 * 4096, np.float32).sum() for _ in blocks]) * 1000:.0f} ms")
+print(f"reused 16 MB buffer x 10: {(lambda z: best(lambda: [(z.fill(0), z.sum()) for _ in blocks]))(np.zeros(1024 * 4096, np.float32)) * 1000:.0f} ms")
