@@ -36,6 +36,8 @@ jobs:
           cmake --build blas -j 4 --target vecengine_py
       - name: Bench
         run: |
-          nproc; python -c "import numpy; numpy.show_config()" | grep -iA3 "blas"
+          nproc; python -c "import platform; print(platform.processor())"
+          if [ "$RUNNER_OS" = Windows ]; then powershell -c "(Get-CimInstance Win32_Processor).Name"; else grep -m1 "model name" /proc/cpuinfo; grep -o -m1 "avx512f" /proc/cpuinfo || echo no-avx512; fi
+          OPENBLAS_VERBOSE=2 PYTHONPATH=blas python -c "import qann, numpy as np; qann.IVFIndex(8, 4).train(np.random.rand(1000, 8).astype(np.float32))"
           for b in noblas blas; do echo "== $b"; PYTHONPATH=$b python .github/scripts/blas_bench.py; done
           echo "== blas OPENBLAS_NUM_THREADS=1"; OPENBLAS_NUM_THREADS=1 PYTHONPATH=blas python .github/scripts/blas_bench.py
