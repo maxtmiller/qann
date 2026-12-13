@@ -21,8 +21,10 @@ using std::vector;
 // while mapped; replacing it by rename (as save_index does) is safe.
 class MappedFile {
 public:
-    // Throws std::runtime_error if the file can't be opened or mapped.
-    explicit MappedFile(const std::filesystem::path& path);
+    // Throws std::runtime_error if the file can't be opened or mapped. With
+    // delete_when_unmapped (Windows only, where a mapped file can't be deleted)
+    // the file goes once the map does.
+    explicit MappedFile(const std::filesystem::path& path, bool delete_when_unmapped = false);
 
     // A new file next to `near`, filled by write(out) and mapped, then deleted, so it lasts only as
     // long as the map. Throws std::runtime_error if it can't be written (nothing is left behind).
