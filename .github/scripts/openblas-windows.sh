@@ -7,5 +7,5 @@ zip=openblas-download.zip
 curl --retry 5 --retry-delay 10 -fsSL -o "$zip" \
   "https://github.com/OpenMathLib/OpenBLAS/releases/download/v$version/OpenBLAS-$version-x64.zip"
 echo "$sha256  $zip" | sha256sum -c -
-unzip -q "$zip" -d "$1"
+7z x -bd -o"$1" "$zip" >/dev/null
 rm "$zip"
