@@ -283,12 +283,15 @@ vector<vector<Neighbor>> IVFIndex::query_batch_impl(span<const float> queries, s
 
     vector<vector<Neighbor>> results(num_queries);
     vector<Probe> probes(block * nprobe_);
+    // one buffer for every block: on Windows a fresh one per block cost as much as the sgemm,
+    // as the large allocation goes back to the OS and every page faults in again zeroed
+    vector<float> dots(block * nlist_);
     for (size_t start = 0; start < num_queries; start += block) {
         const size_t b = std::min(block, num_queries - start);
         const float* q = queries.data() + start * dim_;
 
         VECENGINE_PROF_START(t_coarse);
-        coarse_batch(q, b, probes.data());
+        coarse_batch(q, b, dots.data(), probes.data());
         VECENGINE_PROF_STOP(t_coarse, kProfCoarse);
 
         detail::parallel_for(b, [&](size_t i) {
@@ -388,22 +391,21 @@ vector<IVFIndex::Probe> IVFIndex::coarse_all(span<const float> vec) const {
 }
 
 #ifdef VECENGINE_USE_BLAS
-void IVFIndex::coarse_batch(const float* queries, size_t n, Probe* out) const {
+void IVFIndex::coarse_batch(const float* queries, size_t n, float* dots, Probe* out) const {
     const vector<float>& norms = centroid_sqnorms_;
 
     // dots[i * nlist_ + c] = q_i . c for the whole block in one call
-    vector<float> dots(n * nlist_);
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                 static_cast<int>(n), static_cast<int>(nlist_), static_cast<int>(dim_),
                 1.0f, queries, static_cast<int>(dim_),
                 coarse_centroids_.data(), static_cast<int>(dim_),
-                0.0f, dots.data(), static_cast<int>(nlist_));
+                0.0f, dots, static_cast<int>(nlist_));
 
     const bool ip = metric_ == Metric::InnerProduct;
     detail::parallel_for(n, [&](size_t i) {
         // ||q - c||^2 = ||q||^2 + ||c||^2 - 2 q.c, and ||q||^2 is the same for
         // every list, so ||c||^2 - 2 q.c ranks the lists (-q.c for InnerProduct)
-        const float* row = dots.data() + i * nlist_;
+        const float* row = dots + i * nlist_;
         vector<pair<float, uint16_t>> scored(nlist_);
         for (size_t c = 0; c < nlist_; ++c)
             scored[c] = {ip ? -row[c] : norms[c] - 2.0f * row[c], static_cast<uint16_t>(c)};
