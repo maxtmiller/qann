@@ -177,7 +177,10 @@ def test_sq_token_store(data, tmp_path):
     want, want_scores = brute_force(data, 10)
     hits = sum(len(set(a) & set(b)) for a, b in zip(ids.tolist(), want))
     assert hits / (10 * NQ) >= 0.9
-    np.testing.assert_allclose(scores[:, 0], np.array(want_scores)[:, 0], rtol=0.02)
+    # each returned score is MaxSim of the decoded codes: within rounding of the exact score of that document
+    pos = {int(i): n for n, i in enumerate(data["ids"])}
+    exact = [maxsim(q, data["docs"][pos[int(i)]]) for q, i in zip(data["queries"], ids[:, 0])]
+    np.testing.assert_allclose(scores[:, 0], exact, rtol=0.02)
 
     path = tmp_path / "sq.qann"
     mv.save(path)
