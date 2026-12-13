@@ -1,11 +1,15 @@
-# Temporary (windows-openblas PR): Windows timings with and without OpenBLAS.
+# Temporary (windows-openblas PR): timings with and without OpenBLAS.
 name: Windows BLAS bench
 on:
   pull_request:
     paths: [.github/workflows/win-blas-bench.yml, .github/scripts/blas_bench.py]
 jobs:
   bench:
-    runs-on: windows-2022
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
     defaults:
       run:
         shell: bash
@@ -14,18 +18,24 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: ilammy/msvc-dev-cmd@v1
-      - run: .github/scripts/openblas-windows.sh C:/openblas
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - if: runner.os == 'Windows'
+        run: |
+          .github/scripts/openblas-windows.sh C:/openblas
+          echo "CFG=-G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl" >> $GITHUB_ENV
+          echo "BLASCFG=-DBLA_VENDOR=OpenBLAS -DCMAKE_PREFIX_PATH=C:/openblas" >> $GITHUB_ENV
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
       - run: python -m pip install numpy
-      - name: Build without BLAS
+      - name: Build without and with BLAS
         run: |
-          cmake -B noblas -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DVECENGINE_BUILD_TESTS=OFF -DPython_EXECUTABLE="$(which python)"
+          cmake -B noblas $CFG -DCMAKE_BUILD_TYPE=Release -DVECENGINE_BUILD_TESTS=OFF -DCMAKE_DISABLE_FIND_PACKAGE_BLAS=ON -DPython_EXECUTABLE="$(which python)"
           cmake --build noblas -j 4 --target vecengine_py
-      - name: Build with OpenBLAS
-        run: |
-          cmake -B blas -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DVECENGINE_BUILD_TESTS=OFF -DBLA_VENDOR=OpenBLAS -DCMAKE_PREFIX_PATH=C:/openblas -DPython_EXECUTABLE="$(which python)"
+          cmake -B blas $CFG $BLASCFG -DCMAKE_BUILD_TYPE=Release -DVECENGINE_BUILD_TESTS=OFF -DPython_EXECUTABLE="$(which python)"
           cmake --build blas -j 4 --target vecengine_py
-      - name: Bench (no BLAS, BLAS, no BLAS, BLAS)
+      - name: Bench
         run: |
           nproc
           for b in noblas blas noblas blas; do echo "== $b"; PYTHONPATH=$b python .github/scripts/blas_bench.py; done
+          echo "== blas OPENBLAS_NUM_THREADS=1"; OPENBLAS_NUM_THREADS=1 PYTHONPATH=blas python .github/scripts/blas_bench.py

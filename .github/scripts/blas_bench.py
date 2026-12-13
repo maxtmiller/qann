@@ -27,6 +27,7 @@ ivf = qann.IVFIndex(128, nlist=4096, nprobe=8)
 ivf.train(x, seed=1)
 ivf.add(x)
 print(f"batch_query 10k nlist=4096 nprobe=8: {10_000 / best(lambda: ivf.batch_query(q, 10)):.0f} QPS")
+print(f"query loop 2k nlist=4096 nprobe=8: {2_000 / best(lambda: [ivf.query(v, 10) for v in q[:2_000]]):.0f} QPS")
 
 def train_pq():
     i = qann.IVFIndex(128, 1024)
@@ -38,7 +39,9 @@ print(f"train IVF-PQ nlist=1024 m=16 100k: {best(train_pq):.2f} s")
 
 docs = [(centers[rng.integers(0, 2000, n)] + 0.3 * rng.standard_normal((n, 128))).astype(np.float32) for n in rng.integers(50, 150, 3000)]
 queries = [(centers[rng.integers(0, 2000, 32)] + 0.3 * rng.standard_normal((32, 128))).astype(np.float32) for _ in range(200)]
-mv = qann.MultiVectorIndex(qann.FlatIndex(128, metric=qann.Metric.InnerProduct), token_k=64, k_factor=10)
+tokens = qann.IVFIndex(128, nlist=1024, nprobe=4, metric=qann.Metric.InnerProduct)
+tokens.train(np.concatenate(docs), seed=1)
+mv = qann.MultiVectorIndex(tokens, token_k=64, k_factor=10)
 mv.add(docs)
 print(f"multi-vector query (single): {best(lambda: [mv.query(qq, 10) for qq in queries[:50]]) / 50 * 1000:.2f} ms")
 print(f"multi-vector batch_query 200: {200 / best(lambda: mv.batch_query(queries, 10)):.0f} QPS")
