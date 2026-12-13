@@ -243,9 +243,8 @@ private:
     bool coarse_all_approx() const noexcept;
 
     // Coarse step for n queries (query i at queries + i * dim_): writes each
-    // query's nprobe probes to out + i * nprobe_, in any order. dots is
-    // scratch for n * nlist_ scores.
-    void coarse_batch(const float* queries, size_t n, float* dots, Probe* out) const;
+    // query's nprobe probes to out + i * nprobe_, in any order.
+    void coarse_batch(const float* queries, size_t n, Probe* out) const;
 
     // Fine step: the top k over the probed lists. Without a filter, probes
     // holds the nprobe lists to scan. With one, it holds coarse_all()'s lists,

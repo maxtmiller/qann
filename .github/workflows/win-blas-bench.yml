@@ -2,7 +2,7 @@
 name: Windows BLAS bench
 on:
   pull_request:
-    paths: [.github/workflows/win-blas-bench.yml, .github/scripts/blas_bench.py, src/ivf_index.cpp]
+    paths: [.github/workflows/win-blas-bench.yml, .github/scripts/blas_bench.py]
 jobs:
   bench:
     runs-on: ${{ matrix.os }}
@@ -37,5 +37,5 @@ jobs:
       - name: Bench
         run: |
           nproc; python -c "import numpy; numpy.show_config()" | grep -iA3 "blas"
-          for b in noblas blas noblas blas; do echo "== $b"; PYTHONPATH=$b python .github/scripts/blas_bench.py; done
+          for b in noblas blas; do echo "== $b"; PYTHONPATH=$b python .github/scripts/blas_bench.py; done
           echo "== blas OPENBLAS_NUM_THREADS=1"; OPENBLAS_NUM_THREADS=1 PYTHONPATH=blas python .github/scripts/blas_bench.py
