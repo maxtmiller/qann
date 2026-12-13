@@ -96,9 +96,10 @@ void huge_page_free(void* p, size_t bytes) noexcept {
 
 #ifdef _WIN32
 MappedFile::MappedFile(const std::filesystem::path& path, bool delete_when_unmapped) : path_(path) {
+    if (delete_when_unmapped) delete_after_unmap_ = path;
     // FILE_SHARE_DELETE lets save_index rename a new file into place while an older map is open
     const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                      FILE_ATTRIBUTE_NORMAL | (delete_when_unmapped ? FILE_FLAG_DELETE_ON_CLOSE : 0), nullptr);
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) throw sys_error("open", path);
     LARGE_INTEGER size{};
     if (!::GetFileSizeEx(file, &size)) {
@@ -111,7 +112,7 @@ MappedFile::MappedFile(const std::filesystem::path& path, bool delete_when_unmap
         ::CloseHandle(file);
         throw std::runtime_error("not a qann index file");
     }
-    // the mapping keeps the file open (and, with delete on close, in place) until UnmapViewOfFile
+    // the view keeps the file open until UnmapViewOfFile
     const HANDLE mapping = ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     ::CloseHandle(file);
     if (!mapping) throw sys_error("map", path);
@@ -123,7 +124,10 @@ MappedFile::MappedFile(const std::filesystem::path& path, bool delete_when_unmap
 
 void MappedFile::advise_random(const char*, size_t) const {}
 
-MappedFile::~MappedFile() { ::UnmapViewOfFile(data_); }
+MappedFile::~MappedFile() {
+    ::UnmapViewOfFile(data_);
+    if (!delete_after_unmap_.empty()) ::DeleteFileW(delete_after_unmap_.c_str());
+}
 #else
 MappedFile::MappedFile(const std::filesystem::path& path, bool) : path_(path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
@@ -218,7 +222,7 @@ std::shared_ptr<const MappedFile> MappedFile::temporary(const std::filesystem::p
             if (!out) throw std::runtime_error("failed to write " + name);
         }
 #ifdef _WIN32
-        auto file = std::make_shared<MappedFile>(name, true);   // deleted once unmapped
+        auto file = std::make_shared<MappedFile>(name, true);   // the destructor deletes it after unmapping
 #else
         auto file = std::make_shared<MappedFile>(name);
         std::filesystem::remove(name);  // the map keeps the data until it goes

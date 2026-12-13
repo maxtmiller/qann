@@ -22,8 +22,8 @@ using std::vector;
 class MappedFile {
 public:
     // Throws std::runtime_error if the file can't be opened or mapped. With
-    // delete_when_unmapped (Windows only, where a mapped file can't be deleted)
-    // the file goes once the map does.
+    // delete_when_unmapped (used on Windows, where a mapped file can't be
+    // deleted) the destructor deletes the file after unmapping it.
     explicit MappedFile(const std::filesystem::path& path, bool delete_when_unmapped = false);
 
     // A new file next to `near`, filled by write(out) and mapped, then deleted, so it lasts only as
@@ -46,6 +46,7 @@ private:
     const char* data_ = nullptr;
     size_t size_ = 0;
     std::filesystem::path path_;
+    std::filesystem::path delete_after_unmap_;  // empty unless delete_when_unmapped
 };
 
 // What load_body() needs beyond the stream. A set `file` (the file being
