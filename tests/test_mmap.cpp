@@ -437,7 +437,12 @@ TEST_CASE("mmap: adds, removes and compaction on mapped sparse lists", "[mmap][s
             in_ram->compact();
         }
         require_same_sparse(*in_ram, *mapped, queries, 10);
-        REQUIRE(std::distance(fs::directory_iterator(dir.path), fs::directory_iterator()) == 1);  // nothing left behind
+        // nothing left behind; Windows can't delete a mapped file, so the live map's file stays until the index closes
+#ifdef _WIN32
+        REQUIRE(std::distance(fs::directory_iterator(dir.path), fs::directory_iterator()) == 2);
+#else
+        REQUIRE(std::distance(fs::directory_iterator(dir.path), fs::directory_iterator()) == 1);
+#endif
     }
 
     SECTION("saving over the mapped file, then loading it both ways") {
