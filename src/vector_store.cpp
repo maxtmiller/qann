@@ -6,6 +6,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#undef near   // 16-bit leftovers from windef.h; temporary() has a parameter named near
+#undef far
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
