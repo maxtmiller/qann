@@ -58,14 +58,19 @@ test-command = "pytest {project}/tests"
 before-all = "sed -i -e 's/^mirrorlist=/#mirrorlist=/' -e 's|^# baseurl=|baseurl=|' /etc/yum.repos.d/almalinux*.repo && dnf install -y --disablerepo='*' --enablerepo=appstream,powertools openblas-devel && ln -sf libopenblasp.so.0 /usr/lib64/libopenblas.so"
 
 # clang-cl rather than MSVC's cl: the kernels use GCC-style builtins and
-# per-function target attributes. No BLAS yet, so k-means uses the scalar path.
+# per-function target attributes. OpenBLAS is the official prebuilt DLL, unpacked to
+# C:/openblas by .github/scripts/openblas-windows.sh; delvewheel bundles it into the wheel.
 [tool.cibuildwheel.windows]
 archs = ["AMD64"]
+before-build = "pip install delvewheel"
+repair-wheel-command = "delvewheel repair --add-path C:/openblas/bin -w {dest_dir} {wheel}"
 
 [tool.cibuildwheel.windows.environment]
 CMAKE_GENERATOR = "Ninja"
 CC = "clang-cl"
 CXX = "clang-cl"
+CMAKE_PREFIX_PATH = "C:/openblas"
+BLA_VENDOR = "OpenBLAS"
 
 [tool.cibuildwheel.macos.environment]
 MACOSX_DEPLOYMENT_TARGET = "11.0"
