@@ -53,11 +53,17 @@ endif()
 # ---------------------------------------------------------------------------
 # Compiler flags
 # ---------------------------------------------------------------------------
-add_compile_options(
-  $<$<CONFIG:Release>:-O3>
-  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall>
-  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wextra>
-)
+# clang-cl (Windows) takes MSVC-style options: its Release flags already optimize, and
+# its -Wall means every warning, so the GCC-style flags are for the GCC-style drivers only.
+if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  add_compile_options(/EHsc)
+else()
+  add_compile_options(
+    $<$<CONFIG:Release>:-O3>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wextra>
+  )
+endif()
 
 # AVX2+FMA are x86-only; skip silently on arm64 (Apple Silicon uses NEON).
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i686")

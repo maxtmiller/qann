@@ -230,6 +230,12 @@ private:
     };
 
     struct Column {
+        // noexcept moves, so a vector of columns moves them when it grows: MSVC's
+        // unordered_map move isn't noexcept, and a copy can't be made (CodeRows).
+        Column() = default;
+        Column(Column&&) noexcept = default;
+        Column& operator=(Column&&) noexcept = default;
+
         std::string name;
         ColumnType type;
         RowFlags valid;           // set where the row has a value

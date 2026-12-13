@@ -331,6 +331,7 @@ def test_load_mmap(tmp_path, kind):
     same(index, mapped)
     mapped.save(path)
     same(index, qann.load(path, mmap=True))
+    del mapped, i  # Windows can't delete a mapped file: the live map's temporary file goes with the index (i is the loop's last)
     assert list(tmp_path.iterdir()) == [path]  # the temporary file is gone
 
 

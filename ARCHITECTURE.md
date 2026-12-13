@@ -962,6 +962,7 @@ pip install .               # builds the Python module into a wheel (no C++ test
 ```
 
 - Dependencies come from FetchContent: Catch2 v3.5.3, Google Benchmark v1.8.3, nanobind v3.1.0.
+- Windows: built with clang-cl (Ninja inside the MSVC environment), not MSVC's `cl`, since the kernels use GCC-style builtins (`__builtin_prefetch`) and per-function `target("avx512f")` attributes; CMake gives the MSVC-style driver `/EHsc` instead of `-O3` / `-Wall`. AVX-512 is detected with `__cpuidex` and `_xgetbv` (`__builtin_cpu_supports` needs compiler-rt). Mapped files use `CreateFileMappingW` / `MapViewOfFile`; a mapped file can't be deleted there, so compaction's temporary file is deleted when its map goes, not right after mapping, and saving over a file that an open index still maps is untested there (the tests save over a mapped file only after compaction moved the map to a temporary file). The journal writes through the C runtime (`_wopen` in binary mode, `_write`, `_commit` for fsync) and skips directory syncs. No BLAS yet: k-means and multi-vector re-scoring take the plain loops.
 - BLAS for k-means (`VECENGINE_USE_BLAS`): on Apple, `vecengine_core` links `-framework Accelerate` (PUBLIC, so tests and the Python module link it too). Elsewhere `find_package(BLAS)` plus a `cblas.h` search (also under `include/openblas`); on Debian/Ubuntu `apt install libopenblas-dev`. Configure prints which one it used, or that it fell back to the per-point scan. OpenBLAS runs its own threads inside `sgemm`; if PQ training (which calls it from every `parallel_for` worker) oversubscribes, set `OPENBLAS_NUM_THREADS=1`.
 - Packaging: `pyproject.toml` uses scikit-build-core, builds only `vecengine_py` and `qann_stub` with `VECENGINE_BUILD_TESTS=OFF` (skips fetching Catch2 and Google Benchmark), and installs the module at the wheel root and the stubs as `qann-stubs/`. Runtime dependency: NumPy.
 - `-mavx2 -mfma` are only added on x86 so arm64 builds never see unsupported flags.
@@ -969,7 +970,7 @@ pip install .               # builds the Python module into a wheel (no C++ test
 - Link-time optimization was tried and left off: no query speedup, and k-means training got ~35% slower.
 - `CMAKE_EXPORT_COMPILE_COMMANDS=ON` writes `build/compile_commands.json` for clangd.
 - Targets: `vecengine_core` (static lib), `test_vecengine`, `bench_vecengine`, `vecengine_py` (Python module), `qann_stub` (`qann.pyi`).
-- CI (`.github/workflows/ci.yml`, on pushes to `main` and on PRs): builds and runs `ctest` on `ubuntu-24.04` (with OpenBLAS) and `macos-15`, then runs the siftsmall recall gate on macOS only, since the baseline was recorded with Accelerate. siftsmall is cached between runs.
+- CI (`.github/workflows/ci.yml`, on pushes to `main` and on PRs): builds and runs `ctest` and the Python tests on `ubuntu-24.04` (with OpenBLAS), `macos-15` and `windows-2022` (clang-cl, no BLAS), then runs the siftsmall recall gate on macOS only, since the baseline was recorded with Accelerate. siftsmall is cached between runs.
 
 ---
 

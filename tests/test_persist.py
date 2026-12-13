@@ -1,5 +1,4 @@
 import os
-import signal
 import subprocess
 import sys
 import textwrap
@@ -209,7 +208,7 @@ def test_crash_keeps_every_acknowledged_write(tmp_path):
         acked = int(line)
         if acked >= 40:
             break
-    child.send_signal(signal.SIGKILL)
+    child.kill()  # SIGKILL on POSIX, TerminateProcess on Windows
     child.wait()
     index = qann.open(store)
     assert index.size() >= 50 * (acked + 1)

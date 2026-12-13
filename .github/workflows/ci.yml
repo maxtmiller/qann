@@ -17,13 +17,22 @@ jobs:
         # images retire on 2026-11-02 (actions/runner-images#13518).
         # Ubuntu is pinned so the move of ubuntu-latest to 26 (from 2026-10-19)
         # happens on purpose, not under us.
-        os: [ubuntu-24.04, macos-15]
+        # windows-2022 builds with clang-cl (it takes the GCC-style builtins and
+        # target attributes the kernels use) and no BLAS.
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - name: MSVC environment for clang-cl
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
 
       - name: Install OpenBLAS
         if: runner.os == 'Linux'
@@ -33,10 +42,16 @@ jobs:
         run: python -m pip install numpy pytest scipy
 
       - name: Configure
+        if: runner.os != 'Windows'
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$(which python)"
 
+      - name: Configure (clang-cl, Ninja)
+        if: runner.os == 'Windows'
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DPython_EXECUTABLE="$(which python)"
+
       - name: Build
-        run: cmake --build build -j 4
+        # on Windows keep going past a failed file, so one run shows every compile error
+        run: cmake --build build -j 4 ${{ runner.os == 'Windows' && '-- -k 0' || '' }}
 
       - name: C++ tests
         run: ctest --test-dir build --output-on-failure

@@ -8,6 +8,9 @@
 #if defined(__AVX2__) || defined(__AVX512F__) || VECENGINE_AVX512_DISPATCH
 #  include <immintrin.h>
 #endif
+#ifdef _WIN32
+#  include <intrin.h>   // __cpuid, __cpuidex
+#endif
 
 #if defined(__ARM_NEON)
 #  include <arm_neon.h>
@@ -175,13 +178,29 @@ float inner_product_avx2(const float* a, const float* b, std::size_t n) { return
 // of them, and those would crash on CPUs without it.
 #  define VECENGINE_TARGET_AVX512 __attribute__((target("avx512f")))
 namespace detail {
+#ifdef _WIN32
+// __builtin_cpu_supports needs compiler-rt, which clang-cl builds don't link, so ask CPUID directly:
+// the CPU has AVX-512F (leaf 7, EBX bit 16) and the OS saves its registers (XCR0 opmask, ZMM bits).
+__attribute__((target("xsave"))) static bool cpu_has_avx512f() {
+    int r[4];
+    __cpuid(r, 1);
+    if (!(r[2] & (1 << 27))) return false;   // no OSXSAVE: XCR0 can't be read
+    if ((_xgetbv(0) & 0xE6) != 0xE6) return false;
+    __cpuidex(r, 7, 0);
+    return (r[1] & (1 << 16)) != 0;
+}
+#else
+static bool cpu_has_avx512f() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") != 0;
+}
+#endif
 // QANN_DISABLE_AVX512 (set and not "0") keeps the AVX2 kernels: to compare the
 // two, or on CPUs that lower their clock under AVX-512.
 const bool kAvx512 = [] {
     const char* off = std::getenv("QANN_DISABLE_AVX512");
     if (off && *off && std::string_view(off) != "0") return false;
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx512f") != 0;
+    return cpu_has_avx512f();
 }();
 } // namespace detail
 #else

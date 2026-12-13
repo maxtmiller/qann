@@ -2,10 +2,18 @@
 #include "vecengine/id_map.hpp"
 #include "serialize.hpp"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#undef near   // 16-bit leftovers from windef.h; temporary() has a parameter named near
+#undef far
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -26,7 +34,11 @@ namespace {
 constexpr uint64_t kRowAlign = 64 * 1024;
 
 std::runtime_error sys_error(const std::string& what, const std::filesystem::path& path) {
+#ifdef _WIN32
+    return std::runtime_error("cannot " + what + " " + path.string() + ": Windows error " + std::to_string(::GetLastError()));
+#else
     return std::runtime_error("cannot " + what + " " + path.string() + ": " + std::strerror(errno));
+#endif
 }
 
 #ifdef __linux__
@@ -82,7 +94,42 @@ void huge_page_free(void* p, size_t bytes) noexcept {
     ::operator delete(p);
 }
 
-MappedFile::MappedFile(const std::filesystem::path& path) : path_(path) {
+#ifdef _WIN32
+MappedFile::MappedFile(const std::filesystem::path& path, bool delete_when_unmapped) : path_(path) {
+    if (delete_when_unmapped) delete_after_unmap_ = path;
+    // FILE_SHARE_DELETE lets save_index rename a new file into place while an older map is open
+    const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw sys_error("open", path);
+    LARGE_INTEGER size{};
+    if (!::GetFileSizeEx(file, &size)) {
+        const auto err = sys_error("stat", path);
+        ::CloseHandle(file);
+        throw err;
+    }
+    size_ = static_cast<size_t>(size.QuadPart);
+    if (size_ == 0) {
+        ::CloseHandle(file);
+        throw std::runtime_error("not a qann index file");
+    }
+    // the view keeps the file open until UnmapViewOfFile
+    const HANDLE mapping = ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    ::CloseHandle(file);
+    if (!mapping) throw sys_error("map", path);
+    void* p = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    ::CloseHandle(mapping);
+    if (!p) throw sys_error("map", path);
+    data_ = static_cast<const char*>(p);
+}
+
+void MappedFile::advise_random(const char*, size_t) const {}
+
+MappedFile::~MappedFile() {
+    ::UnmapViewOfFile(data_);
+    if (!delete_after_unmap_.empty()) ::DeleteFileW(delete_after_unmap_.c_str());
+}
+#else
+MappedFile::MappedFile(const std::filesystem::path& path, bool) : path_(path) {
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw sys_error("open", path);
     struct stat st {};
@@ -107,6 +154,11 @@ void MappedFile::advise_random(const char* begin, size_t bytes) const {
     const uintptr_t start = reinterpret_cast<uintptr_t>(begin) & ~(page - 1);
     ::madvise(reinterpret_cast<void*>(start), reinterpret_cast<uintptr_t>(begin) + bytes - start, MADV_RANDOM);
 }
+
+MappedFile::~MappedFile() {
+    ::munmap(const_cast<char*>(data_), size_);
+}
+#endif
 
 void write_pad(std::ostream& out, uint64_t align) {
     // The pad is computed from the stream position, which is the file offset when
@@ -141,10 +193,27 @@ const char* map_next(std::istream& in, const MappedFile& file, uint64_t bytes, s
 
 std::shared_ptr<const MappedFile> MappedFile::temporary(const std::filesystem::path& near,
                                                         const std::function<void(std::ostream&)>& write) {
+#ifdef _WIN32
+    // a unique name from the clock and the address of a local; CREATE_NEW refuses one that exists
+    std::string name;
+    for (int attempt = 0;; ++attempt) {
+        name = (near.parent_path() / (near.filename().string() + ".compact-" + std::to_string(::GetTickCount64()) + "-" +
+                                      std::to_string(reinterpret_cast<uintptr_t>(&name) + attempt)))
+                   .string();
+        const HANDLE h = ::CreateFileA(name.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(h);
+            break;
+        }
+        if (::GetLastError() != ERROR_FILE_EXISTS || attempt == 100)
+            throw sys_error("create a temporary file for compaction next to", near);
+    }
+#else
     std::string name = (near.parent_path() / (near.filename().string() + ".compact-XXXXXX")).string();
     const int fd = ::mkstemp(name.data());
     if (fd < 0) throw sys_error("create a temporary file for compaction next to", near);
     ::close(fd);
+#endif
     try {
         {
             std::ofstream out(name, std::ios::binary | std::ios::trunc);
@@ -152,8 +221,12 @@ std::shared_ptr<const MappedFile> MappedFile::temporary(const std::filesystem::p
             out.close();
             if (!out) throw std::runtime_error("failed to write " + name);
         }
+#ifdef _WIN32
+        auto file = std::make_shared<MappedFile>(name, true);   // the destructor deletes it after unmapping
+#else
         auto file = std::make_shared<MappedFile>(name);
         std::filesystem::remove(name);  // the map keeps the data until it goes
+#endif
         file->path_ = near;  // so the next compaction's file goes next to the index again, not named after this one
         return file;
     } catch (...) {
@@ -161,10 +234,6 @@ std::shared_ptr<const MappedFile> MappedFile::temporary(const std::filesystem::p
         std::filesystem::remove(name, ignored);
         throw;
     }
-}
-
-MappedFile::~MappedFile() {
-    ::munmap(const_cast<char*>(data_), size_);
 }
 
 size_t VectorStore::slots() const noexcept {

@@ -57,5 +57,15 @@ test-command = "pytest {project}/tests"
 # coarse search) ran on one core; point it at the pthreads build, libopenblasp (#170).
 before-all = "sed -i -e 's/^mirrorlist=/#mirrorlist=/' -e 's|^# baseurl=|baseurl=|' /etc/yum.repos.d/almalinux*.repo && dnf install -y --disablerepo='*' --enablerepo=appstream,powertools openblas-devel && ln -sf libopenblasp.so.0 /usr/lib64/libopenblas.so"
 
+# clang-cl rather than MSVC's cl: the kernels use GCC-style builtins and
+# per-function target attributes. No BLAS yet, so k-means uses the scalar path.
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]
+
+[tool.cibuildwheel.windows.environment]
+CMAKE_GENERATOR = "Ninja"
+CC = "clang-cl"
+CXX = "clang-cl"
+
 [tool.cibuildwheel.macos.environment]
 MACOSX_DEPLOYMENT_TARGET = "11.0"

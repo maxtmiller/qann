@@ -6,9 +6,16 @@
 #include "vecengine/multi_vector_index.hpp"
 #include "vecengine/sparse_index.hpp"
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
+#include <algorithm>
 #include <array>
 #if defined(__SSE4_2__)
 #  include <nmmintrin.h>
@@ -100,9 +107,25 @@ uint32_t crc32c(const char* data, size_t n) {
     throw std::runtime_error(what + " " + path.string() + ": " + std::strerror(errno));
 }
 
+// Plain POSIX file descriptors; on Windows the C runtime's equivalents, in binary mode.
+#ifdef _WIN32
+int open_fd(const fs::path& path, int flags) { return ::_wopen(path.c_str(), flags | _O_BINARY, _S_IREAD | _S_IWRITE); }
+int close_fd(int fd) { return ::_close(fd); }
+// _write takes an unsigned count, so long writes go in pieces
+long long write_fd(int fd, const char* data, size_t n) {
+    return ::_write(fd, data, static_cast<unsigned>(std::min<size_t>(n, size_t{1} << 30)));
+}
+int fsync_fd(int fd) { return ::_commit(fd); }   // FlushFileBuffers
+#else
+int open_fd(const fs::path& path, int flags) { return ::open(path.c_str(), flags, 0644); }
+int close_fd(int fd) { return ::close(fd); }
+long long write_fd(int fd, const char* data, size_t n) { return ::write(fd, data, n); }
+int fsync_fd(int fd) { return ::fsync(fd); }
+#endif
+
 void write_all(int fd, const char* data, size_t n, const fs::path& path) {
     while (n > 0) {
-        const ssize_t w = ::write(fd, data, n);
+        const long long w = write_fd(fd, data, n);
         if (w < 0) {
             if (errno == EINTR) continue;
             throw_errno("cannot write", path);
@@ -113,18 +136,24 @@ void write_all(int fd, const char* data, size_t n, const fs::path& path) {
 }
 
 int sync_fd(int fd) {
-#ifdef __APPLE__
-    return ::fsync(fd);
+#if defined(__APPLE__) || defined(_WIN32)
+    return fsync_fd(fd);
 #else
     return ::fdatasync(fd);
 #endif
 }
 
 void sync_path(const fs::path& path, bool directory) {
-    const int fd = ::open(path.c_str(), directory ? O_RDONLY | O_DIRECTORY : O_RDONLY);
+#ifdef _WIN32
+    // NTFS journals directory changes itself, and a directory can't be opened as a file to flush
+    if (directory) return;
+    const int fd = open_fd(path, O_RDWR);
+#else
+    const int fd = open_fd(path, directory ? O_RDONLY | O_DIRECTORY : O_RDONLY);
+#endif
     if (fd < 0) throw_errno("cannot open", path);
-    const int r = ::fsync(fd);
-    ::close(fd);
+    const int r = fsync_fd(fd);
+    close_fd(fd);
     if (r != 0) throw_errno("cannot sync", path);
 }
 
@@ -359,16 +388,16 @@ void write_manifest(const fs::path& dir, uint64_t gen) {
     std::memcpy(buf + 16, &crc, 4);
 
     const fs::path tmp = dir / "MANIFEST.tmp";
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const int fd = open_fd(tmp, O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) throw_errno("cannot create", tmp);
     try {
         write_all(fd, buf, sizeof(buf), tmp);
-        if (::fsync(fd) != 0) throw_errno("cannot sync", tmp);
+        if (fsync_fd(fd) != 0) throw_errno("cannot sync", tmp);
     } catch (...) {
-        ::close(fd);
+        close_fd(fd);
         throw;
     }
-    ::close(fd);
+    close_fd(fd);
     fs::rename(tmp, dir / "MANIFEST");
     sync_path(dir, true);
 }
@@ -438,7 +467,7 @@ Journal::Journal(fs::path dir, uint64_t gen, bool sync_writes)
 Journal::~Journal() {
     if (fd_ >= 0) {
         if (sync_writes_) sync_fd(fd_);
-        ::close(fd_);
+        close_fd(fd_);
     }
 }
 
@@ -446,7 +475,7 @@ Journal::~Journal() {
 // first, holding just its header, synced.
 void Journal::open_log(bool create) {
     const fs::path path = log_path(dir_, gen_);
-    const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND | (create ? O_CREAT | O_EXCL : 0), 0644);
+    const int fd = open_fd(path, O_WRONLY | O_APPEND | (create ? O_CREAT | O_EXCL : 0));
     if (fd < 0) throw_errno("cannot open", path);
     if (create) {
         char header[kLogHeaderBytes];
@@ -455,9 +484,9 @@ void Journal::open_log(bool create) {
         std::memcpy(header + 8, &gen_, 8);
         try {
             write_all(fd, header, sizeof(header), path);
-            if (::fsync(fd) != 0) throw_errno("cannot sync", path);
+            if (fsync_fd(fd) != 0) throw_errno("cannot sync", path);
         } catch (...) {
-            ::close(fd);
+            close_fd(fd);
             throw;
         }
         log_bytes_ = kLogHeaderBytes;
@@ -557,7 +586,7 @@ void Journal::checkpoint(const IndexBase& index) {
     try {
         write_checkpoint(dir_, next, index);
         const fs::path next_log = log_path(dir_, next);
-        const int fd = ::open(next_log.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_EXCL, 0644);
+        const int fd = open_fd(next_log, O_WRONLY | O_APPEND | O_CREAT | O_EXCL);
         if (fd < 0) throw_errno("cannot create", next_log);
         char header[kLogHeaderBytes];
         std::memcpy(header, &kLogMagic, 4);
@@ -565,17 +594,17 @@ void Journal::checkpoint(const IndexBase& index) {
         std::memcpy(header + 8, &next, 8);
         try {
             write_all(fd, header, sizeof(header), next_log);
-            if (::fsync(fd) != 0) throw_errno("cannot sync", next_log);
+            if (fsync_fd(fd) != 0) throw_errno("cannot sync", next_log);
             write_manifest(dir_, next);
         } catch (...) {
-            ::close(fd);
+            close_fd(fd);
             throw;
         }
         // The MANIFEST now names the new generation: switch to its log. A sync
         // in flight still uses the old descriptor, so wait for it first.
         std::unique_lock lk(mu_);
         synced_cv_.wait(lk, [&] { return !syncing_; });
-        ::close(fd_);
+        close_fd(fd_);
         fd_ = fd;
         gen_ = next;
         log_bytes_ = kLogHeaderBytes;
