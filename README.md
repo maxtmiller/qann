@@ -39,8 +39,8 @@ pip install qann
 pip install scipy   # only for the sparse indexes
 ```
 
-- Wheels: Linux (x86_64, aarch64), macOS (Apple Silicon, Intel) and Windows (x86_64), Python 3.10 to 3.14. Windows wheels have no BLAS yet, so training IVF indexes and multi-vector re-scoring are slower there than on Linux and macOS; search speed is otherwise the same. x86_64 needs AVX2 and FMA, and uses AVX-512 kernels at run time on CPUs that have it; set `QANN_DISABLE_AVX512=1` to keep the AVX2 ones.
-- From source: `pip install .` in a checkout. Needs CMake 3.20+, a C++20 compiler (clang-cl on Windows) and, on Linux, optionally OpenBLAS (much faster training).
+- Wheels: Linux (x86_64, aarch64), macOS (Apple Silicon, Intel) and Windows (x86_64), Python 3.10 to 3.14. The Linux and Windows wheels bundle OpenBLAS; macOS uses Accelerate. x86_64 needs AVX2 and FMA, and uses AVX-512 kernels at run time on CPUs that have it; set `QANN_DISABLE_AVX512=1` to keep the AVX2 ones.
+- From source: `pip install .` in a checkout. Needs CMake 3.20+, a C++20 compiler (clang-cl on Windows) and, on Linux and Windows, optionally OpenBLAS (much faster training).
 
 ## Quick start
 
