@@ -265,7 +265,9 @@ vector<vector<Neighbor>> IVFIndex::query_batch_impl(span<const float> queries, s
     assert(queries.size() == num_queries * dim_);
     if (!trained_) throw std::logic_error("train() has not be run yet");
 
-#ifndef VECENGINE_USE_BLAS
+    // Accelerate only: with OpenBLAS (Zen 4 and Zen 5, #209) the batched step lost 20-30% to the
+    // per-query path, as its threads spin after the sgemm and take cores from the scan
+#if !defined(VECENGINE_USE_BLAS) || !defined(__APPLE__)
     return DenseIndex::query_batch_impl(queries, num_queries, k, filter);
 #else
     // a filtered query may probe every list, which the batched coarse step doesn't rank
@@ -387,7 +389,7 @@ vector<IVFIndex::Probe> IVFIndex::coarse_all(span<const float> vec) const {
     return probes;
 }
 
-#ifdef VECENGINE_USE_BLAS
+#if defined(VECENGINE_USE_BLAS) && defined(__APPLE__)
 void IVFIndex::coarse_batch(const float* queries, size_t n, Probe* out) const {
     const vector<float>& norms = centroid_sqnorms_;
 
