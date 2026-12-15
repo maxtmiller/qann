@@ -344,9 +344,9 @@ Per probed list the table is then `m * K` additions instead of a `sub_dim`-long 
 
 `query()` is `coarse()` (a size-`nprobe` heap over exact `l2_distance`s) followed by `scan()` (the fine step above). Each `Probe` carries its list id and its exact coarse distance, which is term `A` of the precomputed tables.
 
-**`query_batch`** (with BLAS; without it, the `DenseIndex` default) replaces the per-query coarse loop. Queries go in blocks of up to 1024, capped so the score buffer (`block * nlist` floats) stays within 32 MB. Per block, `coarse_batch()`:
+**`query_batch`** (with Accelerate; elsewhere the `DenseIndex` default, per-query `query_impl` in parallel) replaces the per-query coarse loop. OpenBLAS used to take this path too, but its threads spin for a while after each sgemm and take cores from the `parallel_for` scan that follows: on Zen 4 (VM2, 10k queries, 200k x 128) it ran 20-30% below the per-query path, and still no faster with the spin cut short (`OPENBLAS_THREAD_TIMEOUT=4`) (#209). Queries go in blocks of up to 1024, capped so the score buffer (`block * nlist` floats) stays within 32 MB. Per block, `coarse_batch()`:
 1. computes `‖c‖²` for every centroid,
-2. makes one `cblas_sgemm` call for all `q·c` dot products in the block, on the calling thread so Accelerate/OpenBLAS can use their own threads without oversubscribing `parallel_for`,
+2. makes one `cblas_sgemm` call for all `q·c` dot products in the block, on the calling thread so Accelerate can use its own threads without oversubscribing `parallel_for`,
 3. per query, in `parallel_for`, ranks the lists by `‖c‖² − 2q·c` (`‖q‖²` is the same for every list) and keeps the `nprobe` lowest with `nth_element`,
 4. recomputes the exact `‖q − c‖²` for those `nprobe` lists only. The sgemm score suffers cancellation, and `A` feeds straight into the returned distances, so it must match `query()`.
 
