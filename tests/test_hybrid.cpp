@@ -272,7 +272,7 @@ TEST_CASE("HybridIndex remove, compact and save keep both sides aligned", "[hybr
     const int kind = GENERATE(0, 1, 2);
     const bool approx_sparse = GENERATE(false, true);
     INFO("dense kind " << kind << ", approximate sparse " << approx_sparse);
-    std::unique_ptr<DenseIndex> dense, ivf;
+    std::unique_ptr<DenseIndex> ivf, dense;   // dense may be a RefineIndex over ivf, which must outlive it
     if (kind == 0) {
         dense = std::make_unique<FlatIndex>(kDim);
     } else if (kind == 1) {
