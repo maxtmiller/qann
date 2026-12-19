@@ -418,10 +418,15 @@ TEST_CASE("HNSW inner product builds like L2 HNSW on the transformed vectors", "
     }
     for (size_t q = 0; q < nq; ++q) std::copy_n(queries.data() + q * dim, dim, aug_q.data() + q * (dim + 1));
 
+    // seeded single-threaded builds, so the comparison is the same every run: two threaded
+    // builds differ run to run, enough at ef 20 to cross the margin now and then
     HNSWIndex ip(dim, 16, 100, false, 1, Metric::InnerProduct);
-    ip.add_batch(data, n);
     HNSWIndex l2(dim + 1, 16, 100, false, 1);
-    l2.add_batch(aug, n);
+    {
+        OneThread one_thread;
+        ip.add_batch(data, n);
+        l2.add_batch(aug, n);
+    }
     for (size_t ef : {20, 50, 100}) {
         CAPTURE(ef);
         ip.set_ef_search(ef);
